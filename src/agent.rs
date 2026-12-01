@@ -12846,6 +12846,7 @@ pub async fn run_agent_turn_with_attachments(
 
     let run_id = start_thread_stream(&thread_id);
     let _run_guard = ThreadRunGuard(thread_id.clone(), run_id);
+    crate::browser::reset_browser_split_dismissal(&thread_id);
 
     // Support `/compact [optional focus instructions]` directly from chat input
     if let Some(raw_inst) = parse_slash_command(&user_prompt, "/compact") {

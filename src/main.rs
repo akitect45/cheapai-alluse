@@ -281,270 +281,142 @@ static CURRENT_UI_OVERLAY: std::sync::LazyLock<
     std::sync::Mutex<crate::browser::UiOverlayCutout>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(crate::browser::UiOverlayCutout::default()));
 
-#[cfg(windows)]
-static LAST_APPLIED_CUTOUT: std::sync::LazyLock<
-    std::sync::Mutex<Option<(isize, i32, i32, i32, i32, i32, u32, u32)>>,
+static CURRENT_BROWSER_VIEWPORT: std::sync::LazyLock<
+    std::sync::Mutex<Option<crate::browser::BrowserViewportRect>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
 
-#[cfg(windows)]
-#[repr(C)]
-struct Win32CutoutParams {
-    bw: i32,
-    bh: i32,
-    rel_left: i32,
-    rel_top: i32,
-    rel_right: i32,
-    rel_bottom: i32,
-    radius: i32,
-    clear_only: bool,
-}
-
-#[cfg(windows)]
-fn build_diff_hrgn(p: &Win32CutoutParams) -> crate::win32_ffi::HRGN {
+fn notify_webview_parent_pos_changed(wv: &WebView) {
+    #[cfg(windows)]
     unsafe {
-        let full = crate::win32_ffi::CreateRectRgn(0, 0, p.bw, p.bh);
-        if full.is_null() {
-            return std::ptr::null_mut();
-        }
-        let hole = if p.radius > 0 {
-            crate::win32_ffi::CreateRoundRectRgn(
-                p.rel_left,
-                p.rel_top,
-                p.rel_right,
-                p.rel_bottom,
-                p.radius * 2,
-                p.radius * 2,
-            )
-        } else {
-            crate::win32_ffi::CreateRectRgn(p.rel_left, p.rel_top, p.rel_right, p.rel_bottom)
-        };
-        if !hole.is_null() {
-            crate::win32_ffi::CombineRgn(full, full, hole, crate::win32_ffi::RGN_DIFF);
-            crate::win32_ffi::DeleteObject(hole);
-        }
-        full
+        let _ = wv.controller().NotifyParentWindowPositionChanged();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = wv;
     }
 }
 
-#[cfg(windows)]
-fn set_window_rgn_or_delete(hwnd: crate::win32_ffi::HWND, rgn: crate::win32_ffi::HRGN) {
-    if hwnd.is_null() || rgn.is_null() {
-        if !rgn.is_null() {
-            unsafe {
-                crate::win32_ffi::DeleteObject(rgn);
-            }
-        }
-        return;
-    }
+fn gentle_redraw_webview_hwnd(hwnd: crate::win32_ffi::HWND) {
+    #[cfg(windows)]
     unsafe {
-        if crate::win32_ffi::SetWindowRgn(hwnd, rgn, 1) == 0 {
-            crate::win32_ffi::DeleteObject(rgn);
+        if hwnd.is_null() {
+            return;
         }
-    }
-}
-
-#[cfg(windows)]
-unsafe extern "system" fn apply_cutout_to_child_proc(
-    child_hwnd: crate::win32_ffi::HWND,
-    lparam: isize,
-) -> i32 {
-    if lparam == 0 || child_hwnd.is_null() {
-        return 1;
-    }
-    unsafe {
-        let p = &*(lparam as *const Win32CutoutParams);
-        if p.clear_only {
-            crate::win32_ffi::SetWindowRgn(child_hwnd, std::ptr::null_mut(), 1);
-        } else {
-            let rgn = build_diff_hrgn(p);
-            if !rgn.is_null() {
-                set_window_rgn_or_delete(child_hwnd, rgn);
-            }
-        }
-    }
-    1
-}
-
-#[cfg(windows)]
-unsafe fn clear_cutout_on_hwnd(hwnd: crate::win32_ffi::HWND) {
-    if hwnd.is_null() {
-        return;
-    }
-    let params = Win32CutoutParams {
-        bw: 0,
-        bh: 0,
-        rel_left: 0,
-        rel_top: 0,
-        rel_right: 0,
-        rel_bottom: 0,
-        radius: 0,
-        clear_only: true,
-    };
-    unsafe {
-        crate::win32_ffi::SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
-        crate::win32_ffi::EnumChildWindows(
-            hwnd,
-            apply_cutout_to_child_proc,
-            (&params as *const Win32CutoutParams) as isize,
-        );
+        // Invalidate without RDW_ERASE so DirectComposition surfaces repaint cleanly without black flicker
         crate::win32_ffi::RedrawWindow(
             hwnd,
             std::ptr::null(),
             std::ptr::null_mut(),
-            crate::win32_ffi::RDW_INVALIDATE
-                | crate::win32_ffi::RDW_ALLCHILDREN
-                | crate::win32_ffi::RDW_UPDATENOW,
+            crate::win32_ffi::RDW_INVALIDATE | crate::win32_ffi::RDW_ALLCHILDREN,
         );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
     }
 }
 
 fn clear_active_cutout_if_any() {
-    #[cfg(windows)]
-    {
-        if let Ok(mut last_guard) = LAST_APPLIED_CUTOUT.lock() {
-            if let Some((prev_hwnd_raw, ..)) = last_guard.take() {
-                unsafe {
-                    clear_cutout_on_hwnd(prev_hwnd_raw as crate::win32_ffi::HWND);
-                }
-            }
-        }
-    }
+    // GDI SetWindowRgn on Chromium DirectComposition WebView2 child HWNDs causes severe GPU
+    // swapchain corruption / visual tearing on Windows 11 when another window or tab activates.
+    // Overlays that intersect the browser viewport now cleanly suspend visibility via SetIsVisible
+    // + SW_HIDE instead of punching HRGN holes into DirectComposition surfaces.
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_browser_overlay_cutout(
-    ui_hwnd: crate::win32_ffi::HWND,
-    browser_hwnd: crate::win32_ffi::HWND,
-    win_size: PhysicalSize<u32>,
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ResolvedBrowserLayout {
+    visible: bool,
+    temporarily_obscured: bool,
+    browser_rect: Rect,
+    actual_browser_w: u32,
+    actual_browser_h: u32,
+    actual_browser_ratio: f64,
+}
+
+fn resolve_effective_browser_layout_physical(
+    phys_width: u32,
+    phys_height: u32,
     scale_factor: f64,
     split_open: bool,
     split_ratio: f32,
-) {
-    #[cfg(windows)]
-    unsafe {
-        if browser_hwnd.is_null() {
-            return;
-        }
-        let m = compute_split_geometry_physical(
-            win_size.width,
-            win_size.height,
-            scale_factor,
-            split_ratio,
-        );
-        let scale = m.scale;
-        let browser_top_h = m.browser_top_h;
-        let ui_w = m.ui_w;
-        let actual_browser_w = m.actual_browser_w;
-        let actual_browser_h = m.actual_browser_h;
+    viewport_override: Option<crate::browser::BrowserViewportRect>,
+    overlay: crate::browser::UiOverlayCutout,
+) -> ResolvedBrowserLayout {
+    let m = compute_split_geometry_physical(phys_width, phys_height, scale_factor, split_ratio);
+    let w = m.w;
+    let h = m.h;
+    let scale = m.scale;
 
-        let ov = CURRENT_UI_OVERLAY
-            .lock()
-            .map(|g| *g)
-            .unwrap_or_default();
-
-        let target_cutout = if split_open && ov.active && ov.width > 1.0 && ov.height > 1.0 {
-            let pad = (2.0 * scale).round() as i32;
-            let ov_left = (ov.x * scale).floor() as i32 - pad;
-            let ov_top = (ov.y * scale).floor() as i32 - pad;
-            let ov_right = ((ov.x + ov.width) * scale).ceil() as i32 + pad;
-            let ov_bottom = ((ov.y + ov.height) * scale).ceil() as i32 + pad;
-            let radius = ((ov.radius.max(0.0)) * scale).round() as i32;
-
-            let rel_left = ov_left - (ui_w as i32);
-            let rel_top = ov_top - (browser_top_h as i32);
-            let rel_right = ov_right - (ui_w as i32);
-            let rel_bottom = ov_bottom - (browser_top_h as i32);
-
-            if rel_right > 0
-                && rel_bottom > 0
-                && rel_left < (actual_browser_w as i32)
-                && rel_top < (actual_browser_h as i32)
-            {
-                Some((
-                    browser_hwnd as isize,
-                    rel_left,
-                    rel_top,
-                    rel_right,
-                    rel_bottom,
-                    radius,
-                    actual_browser_w,
-                    actual_browser_h,
-                ))
-            } else {
-                None
-            }
+    let (base_visible, bx, by, bw, bh) = if let Some(vp) = viewport_override {
+        if !vp.active
+            || !vp.x.is_finite()
+            || !vp.y.is_finite()
+            || !vp.width.is_finite()
+            || !vp.height.is_finite()
+            || vp.width < 8.0
+            || vp.height < 8.0
+        {
+            (false, m.ui_w as i32, m.browser_top_h as i32, m.actual_browser_w, m.actual_browser_h)
         } else {
-            None
-        };
-
-        let mut last_guard = match LAST_APPLIED_CUTOUT.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if *last_guard == target_cutout {
-            return;
-        }
-        let prev_cutout = *last_guard;
-        *last_guard = target_cutout;
-        drop(last_guard);
-
-        if let Some((prev_hwnd_raw, ..)) = prev_cutout {
-            if prev_hwnd_raw != (browser_hwnd as isize) || target_cutout.is_none() {
-                clear_cutout_on_hwnd(prev_hwnd_raw as crate::win32_ffi::HWND);
+            let raw_l = (vp.x * scale).round() as i32;
+            let raw_t = (vp.y * scale).round() as i32;
+            let raw_r = ((vp.x + vp.width) * scale).round() as i32;
+            let raw_b = ((vp.y + vp.height) * scale).round() as i32;
+            let clamped_l = raw_l.clamp(0, w as i32);
+            let clamped_t = raw_t.clamp(0, h as i32);
+            let clamped_r = raw_r.clamp(clamped_l, w as i32);
+            let clamped_b = raw_b.clamp(clamped_t, h as i32);
+            let cw = (clamped_r - clamped_l) as u32;
+            let ch = (clamped_b - clamped_t) as u32;
+            if cw < 8 || ch < 8 {
+                (false, m.ui_w as i32, m.browser_top_h as i32, m.actual_browser_w, m.actual_browser_h)
+            } else {
+                (true, clamped_l, clamped_t, cw, ch)
             }
         }
-
-        match target_cutout {
-            Some((_, rel_left, rel_top, rel_right, rel_bottom, radius, bw, bh)) => {
-                let params = Win32CutoutParams {
-                    bw: bw as i32,
-                    bh: bh as i32,
-                    rel_left,
-                    rel_top,
-                    rel_right,
-                    rel_bottom,
-                    radius,
-                    clear_only: false,
-                };
-                let rgn = build_diff_hrgn(&params);
-                if !rgn.is_null() {
-                    set_window_rgn_or_delete(browser_hwnd, rgn);
-                }
-                crate::win32_ffi::EnumChildWindows(
-                    browser_hwnd,
-                    apply_cutout_to_child_proc,
-                    (&params as *const Win32CutoutParams) as isize,
-                );
-                if !ui_hwnd.is_null() {
-                    crate::win32_ffi::RedrawWindow(
-                        ui_hwnd,
-                        std::ptr::null(),
-                        std::ptr::null_mut(),
-                        crate::win32_ffi::RDW_INVALIDATE
-                            | crate::win32_ffi::RDW_ALLCHILDREN
-                            | crate::win32_ffi::RDW_UPDATENOW,
-                    );
-                }
-            }
-            None => {
-                if prev_cutout
-                    .is_some_and(|(prev_hwnd_raw, ..)| prev_hwnd_raw != (browser_hwnd as isize))
-                {
-                    clear_cutout_on_hwnd(browser_hwnd);
-                }
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (
-            ui_hwnd,
-            browser_hwnd,
-            win_size,
-            scale_factor,
+    } else {
+        (
             split_open,
-            split_ratio,
-        );
+            m.ui_w as i32,
+            m.browser_top_h as i32,
+            m.actual_browser_w,
+            m.actual_browser_h,
+        )
+    };
+
+    let overlay_obscures = if base_visible
+        && overlay.active
+        && overlay.x.is_finite()
+        && overlay.y.is_finite()
+        && overlay.width.is_finite()
+        && overlay.height.is_finite()
+        && overlay.width > 1.0
+        && overlay.height > 1.0
+    {
+        let pad = (2.0 * scale).round() as i32;
+        let ov_l = (overlay.x * scale).floor() as i32 - pad;
+        let ov_t = (overlay.y * scale).floor() as i32 - pad;
+        let ov_r = ((overlay.x + overlay.width) * scale).ceil() as i32 + pad;
+        let ov_b = ((overlay.y + overlay.height) * scale).ceil() as i32 + pad;
+        ov_r > bx && ov_b > by && ov_l < (bx + bw as i32) && ov_t < (by + bh as i32)
+    } else {
+        false
+    };
+
+    let visible = base_visible && !overlay_obscures;
+    let browser_rect = Rect {
+        position: WryPhysPos::new(bx, by).into(),
+        size: WryPhysSize::new(bw.max(1), bh.max(1)).into(),
+    };
+    let actual_browser_ratio = (bw.max(1) as f64) / (w.max(1) as f64);
+
+    ResolvedBrowserLayout {
+        visible,
+        temporarily_obscured: base_visible && overlay_obscures,
+        browser_rect,
+        actual_browser_w: bw.max(1),
+        actual_browser_h: bh.max(1),
+        actual_browser_ratio,
     }
 }
 
@@ -1302,6 +1174,7 @@ fn build_browser_tab_webview(
     let builder = WebViewBuilder::new_with_web_context(web_context)
         .with_url(initial_url)
         .with_bounds(bounds)
+        .with_visible(false)
         .with_background_color(BROWSER_TAB_DEFAULT_BG_RGBA)
         .with_clipboard(true)
         .with_devtools(true)
@@ -1487,17 +1360,55 @@ fn rect_to_physical_xywh(rect: &Rect, scale_factor: f64) -> (i32, i32, u32, u32)
     (pos.x, pos.y, sz.width, sz.height)
 }
 
-fn apply_webview_bounds(wv: &WebView, rect: Rect, scale_factor: f64, visible: bool) {
-    #[cfg(not(target_os = "linux"))]
+fn apply_webview_bounds(
+    wv: &WebView,
+    rect: Rect,
+    scale_factor: f64,
+    visible: bool,
+    z_bottom: bool,
+) {
+    #[cfg(windows)]
     {
-        let _ = (scale_factor, visible);
+        use windows::Win32::Foundation::RECT as WinRect;
+        let _ = visible;
+        let (x, y, w, h) = rect_to_physical_xywh(&rect, scale_factor);
+        let hwnd = webview_raw_hwnd(wv);
+        apply_dark_window_brush_and_clip(hwnd, false);
+        unsafe {
+            let _ = wv.controller().SetBounds(WinRect {
+                left: 0,
+                top: 0,
+                right: w.max(1) as i32,
+                bottom: h.max(1) as i32,
+            });
+            let insert_after = if z_bottom {
+                1 as crate::win32_ffi::HWND // HWND_BOTTOM
+            } else {
+                std::ptr::null_mut() // HWND_TOP
+            };
+            // Synchronous atomic bounds + Z-order prevents SWP_ASYNCWINDOWPOS tearing & Z-fighting
+            crate::win32_ffi::SetWindowPos(
+                hwnd,
+                insert_after,
+                x,
+                y,
+                w.max(1) as i32,
+                h.max(1) as i32,
+                0x0010, // SWP_NOACTIVATE
+            );
+            let _ = wv.controller().NotifyParentWindowPositionChanged();
+        }
+    }
+    #[cfg(all(not(windows), not(target_os = "linux")))]
+    {
+        let _ = (scale_factor, visible, z_bottom);
         let _ = wv.set_bounds(rect);
     }
     #[cfg(target_os = "linux")]
     {
         use gtk::prelude::*;
         use wry::WebViewExtUnix;
-        let _ = scale_factor;
+        let _ = (scale_factor, z_bottom);
         let widget = wv.webview();
         let sf = (widget.scale_factor().max(1)) as f64;
         if visible {
@@ -1525,6 +1436,36 @@ fn apply_webview_bounds(wv: &WebView, rect: Rect, scale_factor: f64, visible: bo
     }
 }
 
+fn reconcile_webview_compositor_state(
+    ui_webview: &WebView,
+    sessions: &[EmbeddedBrowserSession],
+    ui_session_id: &str,
+    browser_should_be_visible: bool,
+    force_redraw: bool,
+) {
+    ensure_clipsiblings_and_zorder(webview_raw_hwnd(ui_webview), true);
+    notify_webview_parent_pos_changed(ui_webview);
+    if force_redraw {
+        gentle_redraw_webview_hwnd(webview_raw_hwnd(ui_webview));
+    }
+    let norm_ui_sid = crate::browser::normalize_browser_session_id(ui_session_id);
+    for sess in sessions {
+        let is_ui_session = sess.session_id == norm_ui_sid;
+        for t in &sess.tabs {
+            let is_active = t.id == sess.active_tab_id;
+            if browser_should_be_visible && is_ui_session && is_active {
+                ensure_clipsiblings_and_zorder(webview_raw_hwnd(&t.webview), false);
+                notify_webview_parent_pos_changed(&t.webview);
+                if force_redraw {
+                    gentle_redraw_webview_hwnd(webview_raw_hwnd(&t.webview));
+                }
+            } else {
+                ensure_clipsiblings_and_zorder(webview_raw_hwnd(&t.webview), true);
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_sessions_visibility_and_bounds(
     ui_webview: &WebView,
@@ -1542,7 +1483,7 @@ fn sync_sessions_visibility_and_bounds(
     // On Windows 11, an iconic/minimized frameless window reports inner_size ~(142, 17) rather than (0, 0).
     // Treat any < 240x120 size as minimized so child WebView bounds/visibility are never mutated while iconic.
     let window_minimized = win_size.width < 240 || win_size.height < 120;
-    let (ui_rect, browser_rect) = compute_layout_rects_physical(
+    let (ui_rect, _) = compute_layout_rects_physical(
         win_size.width,
         win_size.height,
         scale_factor,
@@ -1556,13 +1497,33 @@ fn sync_sessions_visibility_and_bounds(
         scale_factor,
         split_ratio,
     );
+    let viewport_override = CURRENT_BROWSER_VIEWPORT
+        .lock()
+        .ok()
+        .and_then(|g| *g);
+    let current_overlay = CURRENT_UI_OVERLAY
+        .lock()
+        .map(|g| *g)
+        .unwrap_or_default();
+    let resolved = resolve_effective_browser_layout_physical(
+        win_size.width,
+        win_size.height,
+        scale_factor,
+        split_open,
+        split_ratio,
+        viewport_override,
+        current_overlay,
+    );
+    let browser_rect = resolved.browser_rect;
+    let effective_browser_visible = resolved.visible;
+    let temporarily_obscured = resolved.temporarily_obscured;
     let w = m.w;
     let scale = m.scale;
     let (ui_rx, ui_ry, ui_rw, ui_rh) = rect_to_physical_xywh(&ui_rect, scale);
     let (br_rx, br_ry, br_rw, br_rh) = rect_to_physical_xywh(&browser_rect, scale);
-    let actual_browser_w = m.actual_browser_w;
-    let actual_browser_h = m.actual_browser_h;
-    let actual_browser_ratio = m.actual_browser_ratio;
+    let actual_browser_w = resolved.actual_browser_w;
+    let actual_browser_h = resolved.actual_browser_h;
+    let actual_browser_ratio = resolved.actual_browser_ratio;
     let logical_browser_w = (actual_browser_w as f64) / scale;
     let safe_user_zoom = normalize_zoom_factor(user_zoom);
     let effective_zoom = if auto_zoom {
@@ -1573,7 +1534,7 @@ fn sync_sessions_visibility_and_bounds(
     let zoom_milli = (effective_zoom * 1000.0).round() as i32;
     let ratio_milli = (actual_browser_ratio * 100000.0).round() as i32;
 
-    if !window_minimized && !split_open {
+    if !window_minimized && !effective_browser_visible {
         clear_active_cutout_if_any();
     }
 
@@ -1603,7 +1564,7 @@ fn sync_sessions_visibility_and_bounds(
             if prev_ui.map(|p| (p.x, p.y, p.w, p.h))
                 != Some((desired_ui.x, desired_ui.y, desired_ui.w, desired_ui.h))
             {
-                apply_webview_bounds(ui_webview, ui_rect, scale, true);
+                apply_webview_bounds(ui_webview, ui_rect, scale, true, true);
             }
             if prev_ui.map(|p| (p.visible, p.z_bottom)) != Some((true, true)) {
                 ensure_clipsiblings_and_zorder(webview_raw_hwnd(ui_webview), true);
@@ -1646,6 +1607,7 @@ fn sync_sessions_visibility_and_bounds(
     let norm_target_sid = crate::browser::normalize_browser_session_id(target_session_id);
     let mut target_summary: Option<BrowserStateSummary> = None;
     let mut ui_summary: Option<BrowserStateSummary> = None;
+    let mut browser_just_hidden = false;
 
     for sess in sessions {
         let is_ui_session = sess.session_id == norm_ui_sid;
@@ -1673,7 +1635,7 @@ fn sync_sessions_visibility_and_bounds(
                     .lock()
                     .ok()
                     .and_then(|g| g.get(&tab_key).copied());
-                if split_open && is_ui_session && is_active {
+                if effective_browser_visible && is_ui_session && is_active {
                     let desired_tab = AppliedWebViewGeom {
                         x: br_rx,
                         y: br_ry,
@@ -1685,35 +1647,53 @@ fn sync_sessions_visibility_and_bounds(
                         low_memory: false,
                     };
                     if prev_tab != Some(desired_tab) {
+                        let becoming_visible = prev_tab.map(|p| p.visible) != Some(true);
                         if prev_tab.map(|p| p.low_memory) != Some(false) {
                             set_webview_low_memory_mode(&t.webview, false);
                         }
                         if prev_tab.map(|p| (p.x, p.y, p.w, p.h, p.visible))
                             != Some((desired_tab.x, desired_tab.y, desired_tab.w, desired_tab.h, true))
                         {
-                            apply_webview_bounds(&t.webview, browser_rect, scale, true);
+                            apply_webview_bounds(&t.webview, browser_rect, scale, true, false);
                         }
                         if prev_tab.map(|p| p.zoom_milli) != Some(zoom_milli) {
                             let _ = t.webview.zoom(effective_zoom);
                         }
-                        if prev_tab.map(|p| p.visible) != Some(true) {
+                        if becoming_visible {
                             let _ = t.webview.set_visible(true);
                         }
-                        if prev_tab.map(|p| (p.visible, p.z_bottom)) != Some((true, false)) {
-                            ensure_clipsiblings_and_zorder(webview_raw_hwnd(&t.webview), false);
+                        ensure_clipsiblings_and_zorder(webview_raw_hwnd(ui_webview), true);
+                        ensure_clipsiblings_and_zorder(webview_raw_hwnd(&t.webview), false);
+                        notify_webview_parent_pos_changed(&t.webview);
+                        if becoming_visible {
+                            gentle_redraw_webview_hwnd(webview_raw_hwnd(&t.webview));
                         }
                         if let Ok(mut g) = LAST_WEBVIEW_GEOM.lock() {
                             g.insert(tab_key, desired_tab);
                         }
                     }
-                    apply_browser_overlay_cutout(
-                        webview_raw_hwnd(ui_webview),
-                        webview_raw_hwnd(&t.webview),
-                        win_size,
-                        scale_factor,
-                        split_open,
-                        split_ratio,
-                    );
+                } else if temporarily_obscured && is_ui_session && is_active {
+                    // Temporarily obscured by an overlapping modal/menu: hide cleanly WITHOUT
+                    // dropping GPU tiles via MemoryUsageLevel::Low or moving offscreen so closing
+                    // the overlay restores the browser instantaneously with zero redraw flicker.
+                    let desired_suspended = AppliedWebViewGeom {
+                        x: br_rx,
+                        y: br_ry,
+                        w: br_rw,
+                        h: br_rh,
+                        visible: false,
+                        zoom_milli,
+                        z_bottom: true,
+                        low_memory: false,
+                    };
+                    if prev_tab.map(|p| p.visible) != Some(false) {
+                        let _ = t.webview.set_visible(false);
+                        ensure_clipsiblings_and_zorder(webview_raw_hwnd(&t.webview), true);
+                        browser_just_hidden = true;
+                    }
+                    if let Ok(mut g) = LAST_WEBVIEW_GEOM.lock() {
+                        g.insert(tab_key, desired_suspended);
+                    }
                 } else {
                     let desired_hidden = AppliedWebViewGeom {
                         x: hidden_x,
@@ -1734,6 +1714,7 @@ fn sync_sessions_visibility_and_bounds(
                         if !was_hidden {
                             let _ = t.webview.set_visible(false);
                             ensure_clipsiblings_and_zorder(webview_raw_hwnd(&t.webview), true);
+                            browser_just_hidden = true;
                         }
                         if !was_low_memory || !was_hidden {
                             let _ = t
@@ -1741,7 +1722,7 @@ fn sync_sessions_visibility_and_bounds(
                                 .evaluate_script(crate::browser::browser_tab_idle_cleanup_js());
                             set_webview_low_memory_mode(&t.webview, true);
                         }
-                        apply_webview_bounds(&t.webview, hidden_rect, scale, false);
+                        apply_webview_bounds(&t.webview, hidden_rect, scale, false, true);
                         if prev_tab.map(|p| p.zoom_milli) != Some(zoom_milli) {
                             let _ = t.webview.zoom(effective_zoom);
                         }
@@ -1779,6 +1760,7 @@ fn sync_sessions_visibility_and_bounds(
             auto_zoom,
             active_tab_id: sess.active_tab_id.clone(),
             tabs: tab_infos,
+            user_dismissed_split: crate::browser::is_browser_split_user_dismissed(&sess.session_id),
         };
         crate::browser::update_cached_browser_state_for_session(&sess.session_id, summary.clone());
         if is_ui_session {
@@ -1788,6 +1770,10 @@ fn sync_sessions_visibility_and_bounds(
         if sess.session_id == norm_target_sid {
             target_summary = Some(summary);
         }
+    }
+
+    if !window_minimized && browser_just_hidden {
+        gentle_redraw_webview_hwnd(webview_raw_hwnd(ui_webview));
     }
 
     if !window_minimized
@@ -1918,7 +1904,9 @@ fn register_web_mode_gui_dispatcher() {
             }
             BrowserGuiRequest::SetSplit { open, ratio, reply } => {
                 let mut st = crate::browser::get_cached_browser_state();
+                crate::browser::set_browser_split_user_dismissed(&st.session_id, !open);
                 st.split_open = open;
+                st.user_dismissed_split = !open;
                 if let Some(r) = ratio.filter(|r| r.is_finite() && *r > 0.0) {
                     st.split_ratio = crate::config::normalize_browser_width_ratio(r);
                 }
@@ -1933,6 +1921,7 @@ fn register_web_mode_gui_dispatcher() {
                 let _ = reply.send(Ok(serde_json::to_value(st).unwrap_or(Value::Null)));
             }
             BrowserGuiRequest::SplitDragMode { .. } => {}
+            BrowserGuiRequest::SetBrowserViewport { .. } => {}
             BrowserGuiRequest::SetUiOverlay { .. } | BrowserGuiRequest::DismissUiOverlays => {}
             BrowserGuiRequest::SetZoom {
                 auto_zoom,
@@ -2906,6 +2895,63 @@ fn main() -> Result<()> {
                 {
                     saved_normal_bounds.0 = pos;
                 }
+                if !is_window_minimized && !is_window_effectively_minimized(&window) {
+                    notify_webview_parent_pos_changed(&ui_webview);
+                    if let Some(sess) = sessions.iter().find(|s| s.session_id == ui_session_id)
+                        && let Some(t) = sess.tabs.iter().find(|t| t.id == sess.active_tab_id)
+                    {
+                        notify_webview_parent_pos_changed(&t.webview);
+                    }
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => {
+                if !is_window_minimized && !is_window_effectively_minimized(&window) {
+                    let vp_ov = CURRENT_BROWSER_VIEWPORT.lock().ok().and_then(|g| *g);
+                    let ui_ov = CURRENT_UI_OVERLAY.lock().map(|g| *g).unwrap_or_default();
+                    let cur_sz = window.inner_size();
+                    let res = resolve_effective_browser_layout_physical(
+                        cur_sz.width,
+                        cur_sz.height,
+                        window.scale_factor(),
+                        split_open,
+                        split_ratio,
+                        vp_ov,
+                        ui_ov,
+                    );
+                    reconcile_webview_compositor_state(
+                        &ui_webview,
+                        &sessions,
+                        &ui_session_id,
+                        res.visible,
+                        focused,
+                    );
+                }
+            }
+            Event::RedrawRequested(_) => {
+                if !is_window_minimized && !is_window_effectively_minimized(&window) {
+                    let vp_ov = CURRENT_BROWSER_VIEWPORT.lock().ok().and_then(|g| *g);
+                    let ui_ov = CURRENT_UI_OVERLAY.lock().map(|g| *g).unwrap_or_default();
+                    let cur_sz = window.inner_size();
+                    let res = resolve_effective_browser_layout_physical(
+                        cur_sz.width,
+                        cur_sz.height,
+                        window.scale_factor(),
+                        split_open,
+                        split_ratio,
+                        vp_ov,
+                        ui_ov,
+                    );
+                    reconcile_webview_compositor_state(
+                        &ui_webview,
+                        &sessions,
+                        &ui_session_id,
+                        res.visible,
+                        false,
+                    );
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::Resized(new_size),
@@ -3177,6 +3223,9 @@ fn main() -> Result<()> {
                 }
                 BrowserGuiRequest::SetSplit { open, ratio, reply } => {
                     split_open = open;
+                    if !split_dragging {
+                        crate::browser::set_browser_split_user_dismissed(&ui_session_id, !open);
+                    }
                     if let Some(r) = ratio.filter(|r| r.is_finite() && *r > 0.0) {
                         split_ratio = crate::config::normalize_browser_width_ratio(r);
                     }
@@ -3238,44 +3287,44 @@ fn main() -> Result<()> {
                         );
                     }
                 }
+                BrowserGuiRequest::SetBrowserViewport { rect } => {
+                    if let Ok(mut g) = CURRENT_BROWSER_VIEWPORT.lock() {
+                        *g = Some(rect);
+                    }
+                    if !is_window_minimized && !is_window_effectively_minimized(&window) {
+                        let _ = sync_sessions_visibility_and_bounds(
+                            &ui_webview,
+                            &sessions,
+                            &ui_session_id,
+                            &ui_session_id,
+                            window.inner_size(),
+                            window.scale_factor(),
+                            split_open,
+                            split_ratio,
+                            auto_zoom,
+                            user_zoom,
+                            split_dragging,
+                        );
+                    }
+                }
                 BrowserGuiRequest::SetUiOverlay { cutout } => {
                     if let Ok(mut g) = CURRENT_UI_OVERLAY.lock() {
                         *g = cutout;
                     }
                     if !is_window_minimized && !is_window_effectively_minimized(&window) {
-                        #[cfg(windows)]
-                        {
-                            if let Some(sess) =
-                                sessions.iter().find(|s| s.session_id == ui_session_id)
-                                && let Some(t) =
-                                    sess.tabs.iter().find(|t| t.id == sess.active_tab_id)
-                            {
-                                apply_browser_overlay_cutout(
-                                    webview_raw_hwnd(&ui_webview),
-                                    webview_raw_hwnd(&t.webview),
-                                    window.inner_size(),
-                                    window.scale_factor(),
-                                    split_open,
-                                    split_ratio,
-                                );
-                            }
-                        }
-                        #[cfg(not(windows))]
-                        {
-                            let _ = sync_sessions_visibility_and_bounds(
-                                &ui_webview,
-                                &sessions,
-                                &ui_session_id,
-                                &ui_session_id,
-                                window.inner_size(),
-                                window.scale_factor(),
-                                split_open,
-                                split_ratio,
-                                auto_zoom,
-                                user_zoom,
-                                split_dragging,
-                            );
-                        }
+                        let _ = sync_sessions_visibility_and_bounds(
+                            &ui_webview,
+                            &sessions,
+                            &ui_session_id,
+                            &ui_session_id,
+                            window.inner_size(),
+                            window.scale_factor(),
+                            split_open,
+                            split_ratio,
+                            auto_zoom,
+                            user_zoom,
+                            split_dragging,
+                        );
                     }
                 }
                 BrowserGuiRequest::DismissUiOverlays => {
@@ -3292,39 +3341,19 @@ fn main() -> Result<()> {
                             "window.closeCustomSelectPopover && window.closeCustomSelectPopover(false); window.closeCustomContextMenu && window.closeCustomContextMenu();",
                         );
                         if !is_window_minimized && !is_window_effectively_minimized(&window) {
-                            #[cfg(windows)]
-                            {
-                                if let Some(sess) =
-                                    sessions.iter().find(|s| s.session_id == ui_session_id)
-                                    && let Some(t) =
-                                        sess.tabs.iter().find(|t| t.id == sess.active_tab_id)
-                                {
-                                    apply_browser_overlay_cutout(
-                                        webview_raw_hwnd(&ui_webview),
-                                        webview_raw_hwnd(&t.webview),
-                                        window.inner_size(),
-                                        window.scale_factor(),
-                                        split_open,
-                                        split_ratio,
-                                    );
-                                }
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                let _ = sync_sessions_visibility_and_bounds(
-                                    &ui_webview,
-                                    &sessions,
-                                    &ui_session_id,
-                                    &ui_session_id,
-                                    window.inner_size(),
-                                    window.scale_factor(),
-                                    split_open,
-                                    split_ratio,
-                                    auto_zoom,
-                                    user_zoom,
-                                    split_dragging,
-                                );
-                            }
+                            let _ = sync_sessions_visibility_and_bounds(
+                                &ui_webview,
+                                &sessions,
+                                &ui_session_id,
+                                &ui_session_id,
+                                window.inner_size(),
+                                window.scale_factor(),
+                                split_open,
+                                split_ratio,
+                                auto_zoom,
+                                user_zoom,
+                                split_dragging,
+                            );
                         }
                     }
                 }
@@ -4082,7 +4111,7 @@ fn main() -> Result<()> {
                                 split_ratio,
                             );
                             if target_sid != ui_session_id || !split_open {
-                                apply_webview_bounds(&t.webview, b_rect, scale, true);
+                                apply_webview_bounds(&t.webview, b_rect, scale, true, false);
                                 let _ = t.webview.set_visible(true);
                             }
                             let (bx_rel, by_rel) = match b_rect.position {
@@ -5116,5 +5145,88 @@ mod tests {
             .await;
             let _ = crate::browser::browser_close_session(sid).await;
         });
+    }
+
+    #[test]
+    fn test_resolve_effective_browser_layout_honors_dom_viewport_and_hides_when_obscured() {
+        let vp = crate::browser::BrowserViewportRect {
+            active: true,
+            x: 780.0,
+            y: 158.0,
+            width: 660.0,
+            height: 742.0,
+        };
+        let res = resolve_effective_browser_layout_physical(
+            2160,
+            1350,
+            1.5,
+            true,
+            0.46,
+            Some(vp),
+            crate::browser::UiOverlayCutout::default(),
+        );
+        assert!(res.visible);
+        assert!(!res.temporarily_obscured);
+        let (bx, by, bw, bh) = rect_to_physical_xywh(&res.browser_rect, 1.5);
+        assert_eq!((bx, by, bw, bh), (1170, 237, 990, 1113));
+
+        let inactive_vp = crate::browser::BrowserViewportRect {
+            active: false,
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+        };
+        let hidden = resolve_effective_browser_layout_physical(
+            2160,
+            1350,
+            1.5,
+            true,
+            0.46,
+            Some(inactive_vp),
+            crate::browser::UiOverlayCutout::default(),
+        );
+        assert!(!hidden.visible);
+        assert!(!hidden.temporarily_obscured);
+
+        let left_dropdown = crate::browser::UiOverlayCutout {
+            active: true,
+            x: 280.0,
+            y: 520.0,
+            width: 240.0,
+            height: 260.0,
+            radius: 12.0,
+        };
+        let unaffected = resolve_effective_browser_layout_physical(
+            2160,
+            1350,
+            1.5,
+            true,
+            0.46,
+            Some(vp),
+            left_dropdown,
+        );
+        assert!(unaffected.visible);
+        assert!(!unaffected.temporarily_obscured);
+
+        let overlapping_modal = crate::browser::UiOverlayCutout {
+            active: true,
+            x: 410.0,
+            y: 120.0,
+            width: 620.0,
+            height: 600.0,
+            radius: 14.0,
+        };
+        let obscured = resolve_effective_browser_layout_physical(
+            2160,
+            1350,
+            1.5,
+            true,
+            0.46,
+            Some(vp),
+            overlapping_modal,
+        );
+        assert!(!obscured.visible);
+        assert!(obscured.temporarily_obscured);
     }
 }

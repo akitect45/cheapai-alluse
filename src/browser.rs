@@ -96,6 +96,8 @@ pub struct BrowserStateSummary {
     pub auto_zoom: bool,
     pub active_tab_id: String,
     pub tabs: Vec<BrowserTabInfo>,
+    #[serde(default)]
+    pub user_dismissed_split: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
@@ -106,6 +108,15 @@ pub struct UiOverlayCutout {
     pub width: f64,
     pub height: f64,
     pub radius: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct BrowserViewportRect {
+    pub active: bool,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
 }
 
 pub enum BrowserGuiRequest {
@@ -128,6 +139,9 @@ pub enum BrowserGuiRequest {
     },
     SplitDragMode {
         active: bool,
+    },
+    SetBrowserViewport {
+        rect: BrowserViewportRect,
     },
     SetUiOverlay {
         cutout: UiOverlayCutout,
@@ -331,6 +345,7 @@ pub fn default_session_browser_state(session_id: &str) -> BrowserStateSummary {
             url: "https://www.google.com".to_string(),
             active: true,
         }],
+        user_dismissed_split: false,
     }
 }
 
@@ -401,6 +416,47 @@ pub fn update_cached_browser_state_for_session(session_id: &str, mut state: Brow
     }
 }
 
+static BROWSER_SPLIT_USER_DISMISSED: LazyLock<Mutex<HashMap<String, bool>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Records whether the user explicitly closed (`dismissed = true`) or re-opened (`dismissed = false`)
+/// the browser split canvas for a session so background browser automation never forcibly re-opens it.
+pub fn set_browser_split_user_dismissed(session_id: &str, dismissed: bool) {
+    let sid = normalize_browser_session_id(session_id);
+    if let Ok(mut map) = BROWSER_SPLIT_USER_DISMISSED.lock() {
+        if dismissed {
+            map.insert(sid, true);
+        } else {
+            map.remove(&sid);
+        }
+    }
+}
+
+pub fn is_browser_split_user_dismissed(session_id: &str) -> bool {
+    let sid = normalize_browser_session_id(session_id);
+    BROWSER_SPLIT_USER_DISMISSED
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&sid).copied())
+        .unwrap_or(false)
+}
+
+/// Resets sticky browser split dismissal when a brand-new user turn begins on `session_id`.
+pub fn reset_browser_split_dismissal(session_id: &str) {
+    set_browser_split_user_dismissed(session_id, false);
+}
+
+/// Returns `true` iff an automated browser tool should auto-open the right split browser canvas.
+/// Strictly returns `false` if the user already dismissed the canvas during the current turn,
+/// if it is already open, or if the action belongs to a non-visible background session.
+pub fn should_auto_open_browser_split(
+    session_id: &str,
+    is_ui_session: bool,
+    currently_open: bool,
+) -> bool {
+    is_ui_session && !currently_open && !is_browser_split_user_dismissed(session_id)
+}
+
 pub fn get_cached_browser_state_for_session(session_id: &str) -> BrowserStateSummary {
     let sid = normalize_browser_session_id(session_id);
     let global_meta = CACHED_BROWSER_STATE.lock().ok().map(|g| {
@@ -422,6 +478,7 @@ pub fn get_cached_browser_state_for_session(session_id: &str) -> BrowserStateSum
         st.zoom_factor = zoom_factor;
         st.auto_zoom = auto_zoom;
     }
+    st.user_dismissed_split = is_browser_split_user_dismissed(&sid);
     st
 }
 
@@ -2058,6 +2115,32 @@ pub fn handle_browser_ipc_message(raw_body: &str) {
         if let Some(dispatch) = dispatch_opt {
             let _ = dispatch(BrowserGuiRequest::SplitDragMode { active });
         }
+    } else if kind == "browser_viewport_rect" {
+        let active = val.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
+        let x = crate::agent::json_f64(val.get("x"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let y = crate::agent::json_f64(val.get("y"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let width = crate::agent::json_f64(val.get("width"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let height = crate::agent::json_f64(val.get("height"))
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let dispatch_opt = GUI_DISPATCHER.lock().ok().and_then(|g| g.clone());
+        if let Some(dispatch) = dispatch_opt {
+            let _ = dispatch(BrowserGuiRequest::SetBrowserViewport {
+                rect: BrowserViewportRect {
+                    active: active && width >= 8.0 && height >= 8.0,
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            });
+        }
     } else if kind == "ui_overlay_rect" {
         let active = val.get("active").and_then(|v| v.as_bool()).unwrap_or(false);
         let x = crate::agent::json_f64(val.get("x")).unwrap_or(0.0);
@@ -3684,6 +3767,12 @@ pub async fn browser_close_session(session_id: &str) -> Result<Value> {
 }
 
 pub async fn browser_set_split(open: bool, ratio: Option<f32>) -> Result<Value> {
+    let cur_sid = current_browser_session_id();
+    let ui_sid = get_active_ui_browser_session_id();
+    set_browser_split_user_dismissed(&cur_sid, !open);
+    if ui_sid != cur_sid {
+        set_browser_split_user_dismissed(&ui_sid, !open);
+    }
     send_gui_request(
         |reply| BrowserGuiRequest::SetSplit { open, ratio, reply },
         3000,
@@ -7900,5 +7989,31 @@ mod tests {
             );
         }
         remove_web_mode_tab_dom(sid, tid);
+    }
+
+    #[test]
+    fn browser_split_policy_auto_opens_once_and_respects_user_dismissal_until_next_turn() {
+        let sid_a = "thread-split-policy-a";
+        let sid_b = "thread-split-policy-b";
+        reset_browser_split_dismissal(sid_a);
+        reset_browser_split_dismissal(sid_b);
+
+        assert!(should_auto_open_browser_split(sid_a, true, false));
+        assert!(!should_auto_open_browser_split(sid_a, true, true));
+        assert!(!should_auto_open_browser_split(sid_a, false, false));
+
+        set_browser_split_user_dismissed(sid_a, true);
+        assert!(is_browser_split_user_dismissed(sid_a));
+        assert!(!should_auto_open_browser_split(sid_a, true, false));
+        assert!(should_auto_open_browser_split(sid_b, true, false));
+
+        set_browser_split_user_dismissed(sid_a, false);
+        assert!(!is_browser_split_user_dismissed(sid_a));
+        assert!(should_auto_open_browser_split(sid_a, true, false));
+
+        set_browser_split_user_dismissed(sid_a, true);
+        assert!(!should_auto_open_browser_split(sid_a, true, false));
+        reset_browser_split_dismissal(sid_a);
+        assert!(should_auto_open_browser_split(sid_a, true, false));
     }
 }
