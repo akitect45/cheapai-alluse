@@ -10,6 +10,7 @@
 //!   Hangul-safe keyboard/clipboard, DPAPI hardware-encrypted Personal Vault, and physical `ESC` kill-switch.
 
 pub mod agent;
+pub mod agent_guards;
 pub mod allscript;
 pub mod artex;
 pub mod attachments;
@@ -25,6 +26,7 @@ pub mod llm;
 pub mod media;
 pub mod oauth;
 pub mod rules;
+pub mod safety;
 pub mod search;
 pub mod self_heal;
 pub mod server;
