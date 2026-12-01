@@ -46,7 +46,17 @@ use tokio::net::{TcpListener, TcpStream};
 
 pub const SERVER_PORT: u16 = 8877;
 
+static CLI_PORT_OVERRIDE: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+
+pub fn set_server_port_override(port: u16) {
+    CLI_PORT_OVERRIDE.store(port, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn server_port() -> u16 {
+    let cli_port = CLI_PORT_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if cli_port != 0 {
+        return cli_port;
+    }
     std::env::var("ALLUSE_PORT")
         .ok()
         .and_then(|raw| raw.trim().parse::<u16>().ok())
@@ -2186,6 +2196,8 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
             let (os_name, _arch_name, platform_badge) = crate::config::host_platform_summary();
             Ok(json!({
                 "ok": true,
+                "product_name": "AllUse",
+                "version": env!("CARGO_PKG_VERSION"),
                 "os": os_name,
                 "arch": format!("{} ({})", platform_badge, std::env::consts::ARCH),
                 "platform_badge": platform_badge,
@@ -7841,6 +7853,8 @@ mod http_security_tests {
         let st = route_api("GET", "/api/status", "", json!({}))
             .await
             .expect("GET /api/status");
+        assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(st["product_name"], "AllUse");
         assert_eq!(st["config"]["onboarding_completed"], true);
         assert_eq!(st["config"]["web_origin"], crate::config::DEFAULT_WEB_ORIGIN);
     }

@@ -2212,6 +2212,8 @@ Usage         : alluse [OPTIONS]\n\
   (default)           Launch native desktop GUI workbench + embedded multi-tab WebView\n\
   --web, --server     Launch cross-platform HTTP/SSE workbench server (http://127.0.0.1:8877/) and open system browser\n\
   --headless          Launch HTTP/SSE workbench server without opening a window or browser\n\
+  --port <PORT>       Override HTTP server port (also supports ALLUSE_PORT env var, default 8877)\n\
+  --data-dir <PATH>   Override isolated data directory (also supports ALLUSE_DATA_DIR env var)\n\
   --doctor            Print host platform, WebView/CUA runtime, and 8-point diagnostics report (no port bind)\n\
   --verify            Run self-verification suite (Vault, TOTP, CUA Screenshot/Zoom, SQLite)\n\
   --heal              Run 8-point self-healing diagnostics & fault-injection recovery suite\n\
@@ -2358,9 +2360,66 @@ fn attach_parent_console_if_cli(args: &[String]) {
 #[cfg(not(windows))]
 fn attach_parent_console_if_cli(_args: &[String]) {}
 
+fn extract_cli_port(args: &[String]) -> Result<Option<u16>> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--port" || arg == "-p" {
+            let raw = iter
+                .next()
+                .ok_or_else(|| anyhow!("Missing port value after {arg}"))?;
+            let parsed = raw
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| anyhow!("Invalid port value: {raw}"))?;
+            return Ok(Some(parsed));
+        }
+        if let Some(raw) = arg.strip_prefix("--port=") {
+            let parsed = raw
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|p| *p != 0)
+                .ok_or_else(|| anyhow!("Invalid port value: {raw}"))?;
+            return Ok(Some(parsed));
+        }
+    }
+    Ok(None)
+}
+
+fn extract_cli_data_dir(args: &[String]) -> Result<Option<std::path::PathBuf>> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            let raw = iter
+                .next()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Missing directory path after --data-dir"))?;
+            return Ok(Some(std::path::PathBuf::from(raw)));
+        }
+        if let Some(raw) = arg.strip_prefix("--data-dir=") {
+            let clean = raw.trim();
+            if clean.is_empty() {
+                return Err(anyhow!("Missing directory path in --data-dir="));
+            }
+            return Ok(Some(std::path::PathBuf::from(clean)));
+        }
+    }
+    Ok(None)
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     attach_parent_console_if_cli(&args);
+
+    if let Some(cli_port) = extract_cli_port(&args)? {
+        crate::server::set_server_port_override(cli_port);
+    }
+    if let Some(cli_data_dir) = extract_cli_data_dir(&args)? {
+        crate::config::set_data_dir_override(Some(cli_data_dir));
+    }
 
     crate::self_heal::install_panic_and_crash_guard();
     crate::dpi_win32::ensure_process_on_default_desktop();
@@ -4958,6 +5017,8 @@ mod tests {
 
         let help = format_cli_help_text();
         assert!(help.contains("--doctor"));
+        assert!(help.contains("--port <PORT>"));
+        assert!(help.contains("--data-dir <PATH>"));
         assert!(help.contains("darwin-arm64, linux-x64, linux-arm64, win32-arm64, win32-x64"));
         assert!(help.contains("built-in tools"));
 
@@ -4976,6 +5037,55 @@ mod tests {
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
         assert!(tools_count >= 77);
+    }
+
+    #[test]
+    fn test_cli_port_and_data_dir_parsing_and_override() {
+        assert_eq!(
+            extract_cli_port(&["alluse".into(), "--headless".into()]).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_cli_port(&["alluse".into(), "--headless".into(), "--port".into(), "8878".into()])
+                .unwrap(),
+            Some(8878)
+        );
+        assert_eq!(
+            extract_cli_port(&["alluse".into(), "--port=18878".into()]).unwrap(),
+            Some(18878)
+        );
+        assert_eq!(
+            extract_cli_port(&["alluse".into(), "-p".into(), "8879".into()]).unwrap(),
+            Some(8879)
+        );
+        assert!(extract_cli_port(&["alluse".into(), "--port".into(), "0".into()]).is_err());
+        assert!(extract_cli_port(&["alluse".into(), "--port=abc".into()]).is_err());
+        assert!(extract_cli_port(&["alluse".into(), "--port".into()]).is_err());
+
+        assert_eq!(
+            extract_cli_data_dir(&["alluse".into(), "--headless".into()]).unwrap(),
+            None
+        );
+        assert_eq!(
+            extract_cli_data_dir(&[
+                "alluse".into(),
+                "--data-dir".into(),
+                "C:\\Temp\\alluse-iso".into()
+            ])
+            .unwrap(),
+            Some(std::path::PathBuf::from("C:\\Temp\\alluse-iso"))
+        );
+        assert_eq!(
+            extract_cli_data_dir(&["alluse".into(), "--data-dir=/tmp/alluse-iso".into()]).unwrap(),
+            Some(std::path::PathBuf::from("/tmp/alluse-iso"))
+        );
+        assert!(extract_cli_data_dir(&["alluse".into(), "--data-dir".into()]).is_err());
+        assert!(extract_cli_data_dir(&["alluse".into(), "--data-dir=".into()]).is_err());
+
+        // Override precedence check (always reset to 0 after assertion)
+        crate::server::set_server_port_override(18878);
+        assert_eq!(crate::server::server_port(), 18878);
+        crate::server::set_server_port_override(0);
     }
 
     #[test]

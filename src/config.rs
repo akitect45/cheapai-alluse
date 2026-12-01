@@ -798,7 +798,22 @@ pub fn default_cheapai_models() -> Vec<ModelInfo> {
     ]
 }
 
+static CLI_DATA_DIR_OVERRIDE: std::sync::LazyLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+pub fn set_data_dir_override(path: Option<PathBuf>) {
+    if let Ok(mut guard) = CLI_DATA_DIR_OVERRIDE.lock() {
+        *guard = path;
+    }
+}
+
 pub fn data_dir() -> PathBuf {
+    if let Ok(guard) = CLI_DATA_DIR_OVERRIDE.lock() {
+        if let Some(ref explicit) = *guard {
+            let _ = std::fs::create_dir_all(explicit);
+            return explicit.clone();
+        }
+    }
     if let Some(explicit) = std::env::var("ALLUSE_DATA_DIR")
         .ok()
         .map(|s| s.trim().to_string())
