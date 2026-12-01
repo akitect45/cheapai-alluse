@@ -369,6 +369,12 @@ fn config_with_patch(cfg: &AppConfig, mut patch: Value) -> Result<AppConfig> {
                 patch_obj.insert(bool_key.to_string(), json!(b));
             }
         }
+        if let Some(pm) = patch_obj.get("permission_mode").and_then(|v| v.as_str()) {
+            patch_obj.insert(
+                "permission_mode".to_string(),
+                json!(crate::config::normalize_permission_mode(pm)),
+            );
+        }
         if let Some(lang_val) = patch_obj
             .remove("lang")
             .or_else(|| patch_obj.remove("locale"))
@@ -1472,6 +1478,65 @@ async fn write_http_bytes(stream: &mut TcpStream, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Frame-budgeted (16ms / 60fps) SSE Delta Coalescer (Claude Desktop + Cursor pattern).
+///
+/// Merges consecutive `text_delta` or `thinking_delta` events for the same `(type, thread_id, step)`
+/// within a 16ms frame window while flushing immediately when any structural event arrives so
+/// tool transitions, approvals, and turn completion incur zero added latency.
+#[derive(Debug, Default)]
+struct SseDeltaCoalescer {
+    pending: Option<Value>,
+}
+
+impl SseDeltaCoalescer {
+    fn is_coalescable(val: &Value) -> bool {
+        matches!(
+            val.get("type").and_then(|v| v.as_str()),
+            Some("text_delta" | "thinking_delta")
+        )
+    }
+
+    fn same_delta_bucket(a: &Value, b: &Value) -> bool {
+        a.get("type") == b.get("type")
+            && a.get("thread_id") == b.get("thread_id")
+            && a.get("step") == b.get("step")
+    }
+
+    fn push(&mut self, incoming: Value) -> Vec<Value> {
+        let mut ready = Vec::new();
+        if Self::is_coalescable(&incoming) {
+            if let Some(ref mut cur) = self.pending {
+                if Self::same_delta_bucket(cur, &incoming) {
+                    if let Some(add) = incoming.get("delta").and_then(|v| v.as_str()) {
+                        if let Some(existing) = cur.get_mut("delta").and_then(|v| v.as_str().map(str::to_string)) {
+                            cur["delta"] = Value::String(format!("{existing}{add}"));
+                            return ready;
+                        }
+                    }
+                }
+                if let Some(prev) = self.pending.take() {
+                    ready.push(prev);
+                }
+            }
+            self.pending = Some(incoming);
+        } else {
+            if let Some(prev) = self.pending.take() {
+                ready.push(prev);
+            }
+            ready.push(incoming);
+        }
+        ready
+    }
+
+    fn flush(&mut self) -> Option<Value> {
+        self.pending.take()
+    }
+
+    fn has_pending(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
 async fn handle_sse(stream: &mut TcpStream) -> Result<()> {
     let headers = concat!(
         "HTTP/1.1 200 OK\r\n",
@@ -1485,25 +1550,51 @@ async fn handle_sse(stream: &mut TcpStream) -> Result<()> {
     stream.flush().await?;
 
     let mut rx = subscribe_events();
-    let init_evt = json!({ "type": "connected", "ts": now_unix_secs() });
+    let init_evt = json!({ "type": "connected", "ts": now_unix_secs(), "coalesce_ms": 16 });
     let init_line = format!("data: {}\n\n", init_evt);
     write_http_bytes(stream, init_line.as_bytes()).await?;
     stream.flush().await?;
 
+    let mut coalescer = SseDeltaCoalescer::default();
+    let mut last_keepalive = tokio::time::Instant::now();
+
     loop {
-        match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+        let wait_dur = if coalescer.has_pending() {
+            std::time::Duration::from_millis(16)
+        } else {
+            std::time::Duration::from_secs(15)
+        };
+        match tokio::time::timeout(wait_dur, rx.recv()).await {
             Ok(Ok(val)) => {
-                let line = format!("data: {}\n\n", val);
-                if write_http_bytes(stream, line.as_bytes()).await.is_err() {
-                    break;
+                let to_send = coalescer.push(val);
+                if !to_send.is_empty() {
+                    let mut wire = String::new();
+                    for ev in to_send {
+                        wire.push_str(&format!("data: {}\n\n", ev));
+                    }
+                    if write_http_bytes(stream, wire.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                    last_keepalive = tokio::time::Instant::now();
                 }
-                let _ = stream.flush().await;
             }
             Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
             Ok(Err(_)) => break,
             Err(_) => {
-                if write_http_bytes(stream, b": keepalive\n\n").await.is_err() {
-                    break;
+                if let Some(ev) = coalescer.flush() {
+                    let line = format!("data: {}\n\n", ev);
+                    if write_http_bytes(stream, line.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                    last_keepalive = tokio::time::Instant::now();
+                } else if last_keepalive.elapsed() >= std::time::Duration::from_secs(15) {
+                    if write_http_bytes(stream, b": keepalive\n\n").await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                    last_keepalive = tokio::time::Instant::now();
                 }
             }
         }
@@ -1764,6 +1855,7 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                     "ai_self_heal_enabled": cfg.ai_self_heal_enabled,
                     "artex_enabled": cfg.artex_enabled,
                     "auto_load_user_rules": cfg.auto_load_user_rules,
+                    "permission_mode": cfg.permission_mode,
                     "github_auto_refresh": cfg.github_auto_refresh,
                     "onboarding_completed": cfg.onboarding_completed,
                     "models": cfg.models,
@@ -1840,6 +1932,7 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                 "ai_self_heal_enabled": updated.ai_self_heal_enabled,
                 "artex_enabled": updated.artex_enabled,
                 "auto_load_user_rules": updated.auto_load_user_rules,
+                "permission_mode": updated.permission_mode,
                 "subagent_model": updated.subagent_model,
                 "github_auto_refresh": updated.github_auto_refresh,
                 "onboarding_completed": updated.onboarding_completed,
@@ -1892,6 +1985,7 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                 "ai_self_heal_enabled": updated.ai_self_heal_enabled,
                 "artex_enabled": updated.artex_enabled,
                 "auto_load_user_rules": updated.auto_load_user_rules,
+                "permission_mode": updated.permission_mode,
                 "subagent_model": updated.subagent_model,
                 "github_auto_refresh": updated.github_auto_refresh,
                 "onboarding_completed": updated.onboarding_completed,
@@ -2699,6 +2793,11 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                     cfg.effort = crate::config::normalize_reasoning_effort(e).to_string();
                 }
             }
+            if let Some(pm) = body.get("permission_mode").and_then(|v| v.as_str()) {
+                if !pm.trim().is_empty() {
+                    cfg.permission_mode = crate::config::normalize_permission_mode(pm);
+                }
+            }
 
             if mode.eq_ignore_ascii_case("crew") && !crate::crew::is_crew_worker_thread(&tid) {
                 let _ = crate::crew::set_crew_mode_enabled(&tid, true);
@@ -2723,6 +2822,166 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                     attachments,
                 ))
             }
+        }
+
+        ("POST", "/api/chat/steer") => {
+            let tid = non_empty_thread_id(
+                body.get("thread_id")
+                    .or_else(|| body.get("id"))
+                    .and_then(|v| v.as_str()),
+            );
+            let message = body
+                .get("message")
+                .or_else(|| body.get("prompt"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            if message.is_empty() {
+                anyhow::bail!("steer message must not be empty");
+            }
+            let dir = crate::interactive::push_thread_steer(tid, message);
+            Ok(json!({ "ok": true, "steer": dir }))
+        }
+
+        ("GET", "/api/approvals") => {
+            let tid = q.get("thread_id").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+            Ok(json!({
+                "ok": true,
+                "approvals": crate::interactive::list_pending_approvals(tid),
+            }))
+        }
+
+        ("POST", "/api/approvals/respond") => {
+            let approval_id = body
+                .get("approval_id")
+                .or_else(|| body.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let raw_dec = body
+                .get("decision")
+                .and_then(|v| v.as_str())
+                .unwrap_or("deny")
+                .trim()
+                .to_ascii_lowercase();
+            let decision = match raw_dec.as_str() {
+                "approve" | "approve_once" | "allow" | "allow_once" => {
+                    crate::interactive::ApprovalDecision::ApproveOnce
+                }
+                "approve_session" | "allow_session" | "always" => {
+                    crate::interactive::ApprovalDecision::ApproveSession
+                }
+                _ => crate::interactive::ApprovalDecision::Deny,
+            };
+            let view = crate::interactive::respond_to_approval(approval_id, decision)?;
+            Ok(json!({ "ok": true, "approval": view, "decision": decision }))
+        }
+
+        ("GET", "/api/questions") => {
+            let tid = q.get("thread_id").map(|s| s.as_str()).filter(|s| !s.trim().is_empty());
+            Ok(json!({
+                "ok": true,
+                "questions": crate::interactive::list_pending_questions(tid),
+            }))
+        }
+
+        ("POST", "/api/questions/respond") => {
+            let question_id = body
+                .get("question_id")
+                .or_else(|| body.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let selected: Vec<String> = body
+                .get("selected")
+                .or_else(|| body.get("answers"))
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let custom_text = body
+                .get("custom_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let dismissed = body
+                .get("dismissed")
+                .or_else(|| body.get("cancelled"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let remember_default = body
+                .get("remember_default")
+                .or_else(|| body.get("set_as_default"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let view = crate::interactive::respond_to_question(
+                question_id,
+                crate::interactive::QuestionAnswer {
+                    selected,
+                    custom_text,
+                    dismissed,
+                    remember_default,
+                },
+            )?;
+            Ok(json!({ "ok": true, "question": view }))
+        }
+
+        ("GET", "/api/plan") => {
+            let tid = non_empty_thread_id(q.get("thread_id").map(|s| s.as_str()));
+            Ok(json!({
+                "ok": true,
+                "thread_id": tid,
+                "plan": crate::interactive::get_thread_plan(tid),
+            }))
+        }
+
+        ("GET", "/api/artifacts") => {
+            let tid = non_empty_thread_id(q.get("thread_id").map(|s| s.as_str()));
+            Ok(json!({
+                "ok": true,
+                "thread_id": tid,
+                "artifacts": crate::interactive::list_thread_artifacts(tid),
+            }))
+        }
+
+        ("POST", "/api/artifacts") => {
+            let tid = non_empty_thread_id(
+                body.get("thread_id")
+                    .and_then(|v| v.as_str()),
+            );
+            let id_opt = body.get("id").and_then(|v| v.as_str());
+            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Artifact");
+            let kind = body.get("kind").and_then(|v| v.as_str()).unwrap_or("html");
+            let language = body.get("language").and_then(|v| v.as_str()).unwrap_or("");
+            let content = body.get("content").and_then(|v| v.as_str()).unwrap_or("");
+            let summary = body.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+            let rec = crate::interactive::upsert_artifact(tid, id_opt, title, kind, language, content, summary);
+            Ok(json!({ "ok": true, "artifact": rec }))
+        }
+
+        ("POST", "/api/chat/followups") => {
+            let prompt = body.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            let reply = body.get("reply").and_then(|v| v.as_str()).unwrap_or("");
+            let tools: Vec<String> = body
+                .get("tools_used")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
+            let lang = body
+                .get("language")
+                .and_then(|v| v.as_str())
+                .unwrap_or_else(|| {
+                    if get_config().language.eq_ignore_ascii_case("en") {
+                        "en"
+                    } else {
+                        "ko"
+                    }
+                });
+            let suggestions = crate::followups::generate_followup_suggestions(prompt, reply, &tools, lang);
+            Ok(json!({ "ok": true, "suggestions": suggestions }))
         }
 
         ("POST", "/api/chat/queue/cancel") => {
@@ -7352,5 +7611,89 @@ mod http_security_tests {
             std::env::remove_var("ALLUSE_GLOBAL_SKILLS_HOME");
         }
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sse_delta_coalescer_merges_adjacent_deltas_and_flushes_on_structural_events() {
+        let mut c = SseDeltaCoalescer::default();
+        assert!(c.push(json!({"type":"text_delta","thread_id":"t1","step":1,"delta":"Hel"})).is_empty());
+        assert!(c.push(json!({"type":"text_delta","thread_id":"t1","step":1,"delta":"lo "})).is_empty());
+        assert!(c.push(json!({"type":"text_delta","thread_id":"t1","step":1,"delta":"AllUse"})).is_empty());
+
+        let flushed = c.push(json!({"type":"tool_start","thread_id":"t1","name":"fs_read_file"}));
+        assert_eq!(flushed.len(), 2);
+        assert_eq!(flushed[0]["type"], "text_delta");
+        assert_eq!(flushed[0]["delta"], "Hello AllUse");
+        assert_eq!(flushed[1]["type"], "tool_start");
+        assert!(!c.has_pending());
+    }
+
+    #[tokio::test]
+    async fn interactive_routes_steer_artifacts_plan_and_followups_roundtrip() {
+        let steer = route_api(
+            "POST",
+            "/api/chat/steer",
+            "",
+            json!({ "thread_id": "t-route-test", "message": "Focus on tests" }),
+        )
+        .await
+        .expect("POST /api/chat/steer");
+        assert_eq!(steer["ok"], true);
+
+        let art = route_api(
+            "POST",
+            "/api/artifacts",
+            "",
+            json!({
+                "thread_id": "t-route-test",
+                "title": "Demo Widget",
+                "kind": "html",
+                "content": "<div>Hello</div>"
+            }),
+        )
+        .await
+        .expect("POST /api/artifacts");
+        assert_eq!(art["ok"], true);
+        assert_eq!(art["artifact"]["version"], 1);
+
+        let listed = route_api("GET", "/api/artifacts", "thread_id=t-route-test", json!({}))
+            .await
+            .expect("GET /api/artifacts");
+        assert_eq!(listed["artifacts"].as_array().unwrap().len(), 1);
+
+        let fups = route_api(
+            "POST",
+            "/api/chat/followups",
+            "",
+            json!({
+                "prompt": "Fix server",
+                "reply": "Done",
+                "tools_used": ["fs_edit_file"],
+                "language": "ko"
+            }),
+        )
+        .await
+        .expect("POST /api/chat/followups");
+        assert_eq!(fups["ok"], true);
+        assert_eq!(fups["suggestions"].as_array().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn permission_mode_routes_support_yolo_auto_plan_and_legacy_migration() {
+        let orig = get_config().permission_mode;
+        for (input, expected) in [
+            ("yolo", "yolo"),
+            ("plan", "plan"),
+            ("plan_only", "plan"),
+            ("ask_on_risk", "auto"),
+            ("auto", "auto"),
+        ] {
+            let res = route_api("POST", "/api/config", "", json!({ "permission_mode": input }))
+                .await
+                .expect("POST /api/config permission_mode");
+            assert_eq!(res["permission_mode"], expected);
+            assert_eq!(get_config().permission_mode, expected);
+        }
+        let _ = route_api("POST", "/api/config", "", json!({ "permission_mode": orig })).await;
     }
 }

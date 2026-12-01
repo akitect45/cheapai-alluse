@@ -110,6 +110,18 @@ fn default_auto_load_user_rules() -> bool {
     true
 }
 
+pub fn normalize_permission_mode(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "yolo" | "full" | "bypass" | "all" | "unrestricted" => "yolo".to_string(),
+        "plan" | "plan_only" | "readonly" | "read_only" => "plan".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+fn default_permission_mode() -> String {
+    "auto".to_string()
+}
+
 pub fn detect_system_ui_language() -> &'static str {
     for var in ["ALLUSE_LANG", "LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(val) = std::env::var(var) {
@@ -310,6 +322,8 @@ pub struct AppConfig {
     pub artex_enabled: bool,
     #[serde(default = "default_auto_load_user_rules")]
     pub auto_load_user_rules: bool,
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String, // "yolo" | "auto" | "plan"
     /// Canonical paths excluded individually from automatic rule injection.
     pub disabled_user_rule_paths: Vec<String>,
     /// Empty selects a callable model for each delegated task automatically.
@@ -403,6 +417,7 @@ impl Default for AppConfig {
             ai_self_heal_enabled: DEFAULT_AI_SELF_HEAL_ENABLED,
             artex_enabled: true,
             auto_load_user_rules: true,
+            permission_mode: default_permission_mode(),
             disabled_user_rule_paths: Vec::new(),
             subagent_model: String::new(),
             github_auto_refresh: false,
@@ -2965,5 +2980,20 @@ mod credential_security_tests {
         assert_eq!(from_auth.web_origin, DEFAULT_WEB_ORIGIN);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn permission_mode_normalizes_yolo_auto_plan_and_migrates_legacy() {
+        assert_eq!(AppConfig::default().permission_mode, "auto");
+        assert_eq!(normalize_permission_mode("yolo"), "yolo");
+        assert_eq!(normalize_permission_mode("FULL"), "yolo");
+        assert_eq!(normalize_permission_mode("bypass"), "yolo");
+        assert_eq!(normalize_permission_mode("auto"), "auto");
+        assert_eq!(normalize_permission_mode("ask_on_risk"), "auto");
+        assert_eq!(normalize_permission_mode("ask"), "auto");
+        assert_eq!(normalize_permission_mode("plan"), "plan");
+        assert_eq!(normalize_permission_mode("plan_only"), "plan");
+        assert_eq!(normalize_permission_mode("readonly"), "plan");
+        assert_eq!(normalize_permission_mode("unknown"), "auto");
     }
 }

@@ -31,12 +31,23 @@ pub struct LlmTurnMessage {
     pub tool_calls: Vec<ToolCallItem>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LlmUsageStats {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_creation_tokens: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LlmResponse {
     pub content: String,
     pub thinking: String,
     pub tool_calls: Vec<ToolCallItem>,
     pub model: String,
+    #[serde(default)]
+    pub usage: LlmUsageStats,
 }
 
 #[derive(Debug, Clone)]
@@ -1504,6 +1515,23 @@ pub(crate) fn build_anthropic_messages_request_body(
         }));
     }
 
+    // Breakpoint 3 (Anthropic Ephemeral Prompt Caching): cache penultimate turn boundary
+    // so multi-step tool-use loops hit KV cache on the entire conversation prefix.
+    if messages.len() >= 2 {
+        let pen_idx = messages.len() - 2;
+        if let Some(last_block) = messages[pen_idx]
+            .get_mut("content")
+            .and_then(|c| c.as_array_mut())
+            .and_then(|arr| arr.last_mut())
+            .and_then(|b| b.as_object_mut())
+        {
+            last_block.insert(
+                "cache_control".to_string(),
+                json!({ "type": "ephemeral" }),
+            );
+        }
+    }
+
     let budget_tokens = match effort.trim().to_ascii_lowercase().as_str() {
         "low" | "minimal" => Some(2048u64),
         "medium" => Some(6144u64),
@@ -1526,10 +1554,17 @@ pub(crate) fn build_anthropic_messages_request_body(
         });
     }
     if !system_blocks.is_empty() {
+        // Breakpoint 1: cache stable system prompt prefix
+        if let Some(last_sys) = system_blocks.last_mut().and_then(|v| v.as_object_mut()) {
+            last_sys.insert(
+                "cache_control".to_string(),
+                json!({ "type": "ephemeral" }),
+            );
+        }
         body["system"] = Value::Array(system_blocks);
     }
     if !tools.is_empty() {
-        let anth_tools: Vec<Value> = tools
+        let mut anth_tools: Vec<Value> = tools
             .iter()
             .filter_map(|t| {
                 let func = t.get("function").unwrap_or(t);
@@ -1554,6 +1589,13 @@ pub(crate) fn build_anthropic_messages_request_body(
             })
             .collect();
         if !anth_tools.is_empty() {
+            // Breakpoint 2: cache complete tool schema block
+            if let Some(last_tool) = anth_tools.last_mut().and_then(|v| v.as_object_mut()) {
+                last_tool.insert(
+                    "cache_control".to_string(),
+                    json!({ "type": "ephemeral" }),
+                );
+            }
             body["tools"] = Value::Array(anth_tools);
         }
     }
@@ -2039,12 +2081,21 @@ impl<'a, F: FnMut(StreamDelta)> SseStreamState<'a, F> {
         }
         match ev_type {
             "message_start" => {
-                if let Some(m) = val
-                    .get("message")
-                    .and_then(|msg| msg.get("model"))
-                    .and_then(|v| v.as_str())
-                {
-                    self.out.model = m.to_string();
+                if let Some(msg) = val.get("message") {
+                    if let Some(m) = msg.get("model").and_then(|v| v.as_str()) {
+                        self.out.model = m.to_string();
+                    }
+                    if let Some(u) = msg.get("usage") {
+                        if let Some(v) = u.get("input_tokens").and_then(|n| n.as_u64()) {
+                            self.out.usage.input_tokens = v;
+                        }
+                        if let Some(v) = u.get("cache_read_input_tokens").and_then(|n| n.as_u64()) {
+                            self.out.usage.cache_read_tokens = v;
+                        }
+                        if let Some(v) = u.get("cache_creation_input_tokens").and_then(|n| n.as_u64()) {
+                            self.out.usage.cache_creation_tokens = v;
+                        }
+                    }
                 }
             }
             "content_block_start" => {
@@ -2112,6 +2163,21 @@ impl<'a, F: FnMut(StreamDelta)> SseStreamState<'a, F> {
                 }
             }
             "message_delta" => {
+                if let Some(u) = val.get("usage") {
+                    if let Some(v) = u.get("output_tokens").and_then(|n| n.as_u64()) {
+                        self.out.usage.output_tokens = v;
+                    }
+                    if let Some(v) = u.get("input_tokens").and_then(|n| n.as_u64()) {
+                        if v > 0 {
+                            self.out.usage.input_tokens = v;
+                        }
+                    }
+                    if let Some(v) = u.get("cache_read_input_tokens").and_then(|n| n.as_u64()) {
+                        if v > 0 {
+                            self.out.usage.cache_read_tokens = v;
+                        }
+                    }
+                }
                 if val
                     .get("delta")
                     .and_then(|d| d.get("stop_reason"))
@@ -2477,6 +2543,20 @@ impl<'a, F: FnMut(StreamDelta)> SseStreamState<'a, F> {
                 {
                     self.out.model = m.to_string();
                 }
+                if let Some(u) = resp_obj.get("usage") {
+                    if let Some(v) = u.get("input_tokens").and_then(|n| n.as_u64()) {
+                        self.out.usage.input_tokens = v;
+                    }
+                    if let Some(v) = u.get("output_tokens").and_then(|n| n.as_u64()) {
+                        self.out.usage.output_tokens = v;
+                    }
+                    if let Some(v) = u
+                        .pointer("/input_tokens_details/cached_tokens")
+                        .and_then(|n| n.as_u64())
+                    {
+                        self.out.usage.cache_read_tokens = v;
+                    }
+                }
 
                 let need_thinking_backfill = self.out.thinking.trim().is_empty();
                 let need_text_backfill = self.out.content.trim().is_empty();
@@ -2698,8 +2778,13 @@ where
             if is_claude_oauth {
                 hdrs.push((
                     "anthropic-beta",
-                    "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14"
+                    "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,prompt-caching-2024-07-31"
                         .to_string(),
+                ));
+            } else {
+                hdrs.push((
+                    "anthropic-beta",
+                    "interleaved-thinking-2025-05-14,prompt-caching-2024-07-31".to_string(),
                 ));
             }
             hdrs
@@ -4032,6 +4117,7 @@ mod api_style_tests {
             content: "파일을 확인하겠습니다.\n<tool_call>\n{\"name\": \"fs_read_file\", \"arguments\": {\"path\": \"Cargo.toml\", \"max_lines\": 50}}\n</tool_call>".to_string(),
             thinking: String::new(),
             tool_calls: Vec::new(),
+            ..Default::default()
         };
         let finished = finish_response(inline_resp, None).unwrap();
         assert_eq!(finished.content, "파일을 확인하겠습니다.");
@@ -4636,18 +4722,21 @@ mod error_redaction_tests {
             "You are Claude Code, Anthropic's official CLI for Claude."
         );
         assert_eq!(body["system"][1]["text"], "Main instructions");
+        assert_eq!(body["system"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["messages"][0]["content"][1]["type"], "image");
         assert_eq!(body["messages"][0]["content"][2]["source"]["media_type"], "image/jpeg");
         assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
+        assert_eq!(body["messages"][1]["content"][1]["cache_control"]["type"], "ephemeral");
         assert_eq!(body["messages"][2]["role"], "user");
         assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
         assert_eq!(body["tools"][0]["name"], "fs_list_dir");
+        assert_eq!(body["tools"][0]["cache_control"]["type"], "ephemeral");
 
         let mut deltas = Vec::new();
         let mut st = SseStreamState::new("claude-sonnet-4-6".to_string(), "", |d| deltas.push(d));
         let lines = [
             "event: message_start",
-            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\"}}",
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":1200,\"cache_read_input_tokens\":900,\"cache_creation_input_tokens\":300}}}",
             "",
             "event: content_block_start",
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
@@ -4661,6 +4750,8 @@ mod error_redaction_tests {
             "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_9\",\"name\":\"fs_read_file\",\"input\":{}}}",
             "event: content_block_delta",
             "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}",
+            "event: message_delta",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":85}}",
             "event: message_stop",
             "data: {\"type\":\"message_stop\"}",
         ];
@@ -4671,6 +4762,10 @@ mod error_redaction_tests {
         }
         assert_eq!(st.out.thinking, "Plan");
         assert_eq!(st.out.content, "Hello Claude");
+        assert_eq!(st.out.usage.input_tokens, 1200);
+        assert_eq!(st.out.usage.output_tokens, 85);
+        assert_eq!(st.out.usage.cache_read_tokens, 900);
+        assert_eq!(st.out.usage.cache_creation_tokens, 300);
         let tc = st.tc_builders.get(&2).unwrap();
         assert_eq!(tc.0, "toolu_9");
         assert_eq!(tc.1, "fs_read_file");
