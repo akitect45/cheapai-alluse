@@ -157,7 +157,7 @@
             <div id="steerBanner" class="steer-banner" hidden>
               <span>에이전트가 작업 중입니다. 입력 후 즉시 방향을 바꾸거나 다음 턴으로 예약할 수 있습니다.</span>
               <span class="steer-banner-actions">
-                <button id="steerNowBtn" type="button" class="btn btn-primary" style="height:26px;font-size:11.5px">즉시 방향 전환</button>
+                <button id="steerNowBtn" type="button" class="btn btn-primary btn-compact">즉시 방향 전환</button>
                 <button id="queueNextBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px">다음 턴 예약</button>
               </span>
             </div>
@@ -343,8 +343,8 @@
               <span id="openaiOAuthStatus" class="mono" style="font-size:11px;color:var(--ink-3)">미연결</span>
             </div>
             <div class="au-auth-actions" style="margin-top:6px">
-              <button id="openaiOAuthBtn" type="button" class="btn" style="height:26px;font-size:11.5px">연결</button>
-              <button id="openaiOAuthDisconnectBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px" hidden>해제</button>
+              <button id="openaiOAuthBtn" type="button" class="btn btn-compact">연결</button>
+              <button id="openaiOAuthDisconnectBtn" type="button" class="btn btn-ghost btn-compact" hidden>해제</button>
             </div>
           </div>
 
@@ -354,8 +354,8 @@
               <span id="claudeOAuthStatus" class="mono" style="font-size:11px;color:var(--ink-3)">미연결</span>
             </div>
             <div class="au-auth-actions" style="margin-top:6px">
-              <button id="claudeOAuthBtn" type="button" class="btn" style="height:26px;font-size:11.5px">연결</button>
-              <button id="claudeOAuthDisconnectBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px" hidden>해제</button>
+              <button id="claudeOAuthBtn" type="button" class="btn btn-compact">연결</button>
+              <button id="claudeOAuthDisconnectBtn" type="button" class="btn btn-ghost btn-compact" hidden>해제</button>
             </div>
           </div>
 
@@ -365,9 +365,21 @@
               <span id="githubOAuthStatus" class="mono" style="font-size:11px;color:var(--ink-3)">미연결</span>
             </div>
             <div class="au-auth-actions" style="margin-top:6px">
-              <button id="githubOAuthBtn" type="button" class="btn" style="height:26px;font-size:11.5px">연결</button>
-              <button id="githubOAuthDisconnectBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px" hidden>해제</button>
+              <button id="githubOAuthBtn" type="button" class="btn btn-compact">연결</button>
+              <button id="githubOAuthDisconnectBtn" type="button" class="btn btn-ghost btn-compact" hidden>해제</button>
             </div>
+          </div>
+        </div>
+
+        <div id="oauthManualBox" class="au-auth-box" style="margin-top:8px" hidden>
+          <div class="au-auth-summary">
+            <strong id="oauthManualTitle">OAuth 수동 코드 완료</strong>
+            <span id="oauthManualHint" class="au-auth-sub">브라우저 승인 후 자동 연결되지 않으면 콜백 URL 또는 인증 코드를 붙여넣으세요.</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            <input id="oauthManualCodeInput" type="text" class="field-input mono" style="flex:1 1 200px" placeholder="콜백 URL (http://localhost:...) 또는 인증 코드">
+            <button id="oauthManualSubmitBtn" type="button" class="btn btn-primary">코드 완료</button>
+            <button id="oauthManualCancelBtn" type="button" class="btn btn-ghost">취소</button>
           </div>
         </div>
       </section>
@@ -465,7 +477,7 @@
     <div class="dialog-body">
       <section class="settings-group">
         <h3 class="settings-group-title">1. 화면 테마</h3>
-        <div id="onboardThemeGroup" class="tri-theme-group" role="group" aria-label="초기 화면 테마">
+        <div id="onboardThemeGroup" class="tri-theme-group two-col" role="group" aria-label="초기 화면 테마">
           <button type="button" class="tri-opt active" data-onboard-theme="dark">Obsidian 다크</button>
           <button type="button" class="tri-opt" data-onboard-theme="light">Pure 라이트</button>
         </div>

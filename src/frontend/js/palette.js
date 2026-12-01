@@ -58,6 +58,12 @@ export function initDialogs({
   const githubOAuthStatus = document.getElementById("githubOAuthStatus");
   const githubOAuthBtn = document.getElementById("githubOAuthBtn");
   const githubOAuthDisconnectBtn = document.getElementById("githubOAuthDisconnectBtn");
+  const oauthManualBox = document.getElementById("oauthManualBox");
+  const oauthManualTitle = document.getElementById("oauthManualTitle");
+  const oauthManualHint = document.getElementById("oauthManualHint");
+  const oauthManualCodeInput = document.getElementById("oauthManualCodeInput");
+  const oauthManualSubmitBtn = document.getElementById("oauthManualSubmitBtn");
+  const oauthManualCancelBtn = document.getElementById("oauthManualCancelBtn");
   const setBaseUrl = document.getElementById("setBaseUrl");
   const setApiKey = document.getElementById("setApiKey");
   const setModel = document.getElementById("setModel");
@@ -86,6 +92,7 @@ export function initDialogs({
 
   let latestUpdateInfo = null;
   let devicePollTimer = null;
+  let pendingOAuth = null;
 
   const setEffortDd = createDropdown(setEffortHost, {
     id: "setEffortHost",
@@ -357,104 +364,134 @@ export function initDialogs({
     }
   }
 
-  function renderRulesAndSkillsInspectors(rulesData, skillsData) {
-    if (rulesInspectorList) {
-      const allRules = [
-        ...(rulesData?.globalRules || []).map((r) => ({ ...r, scope: "글로벌" })),
-        ...(rulesData?.workspaceRules || []).map((r) => ({ ...r, scope: "워크스페이스" })),
-      ];
-      rulesInspectorList.innerHTML = "";
-      if (!allRules.length) {
-        rulesInspectorList.innerHTML = `<span style="font-size:12px;color:var(--ink-3)">감지된 규칙 파일이 없습니다.</span>`;
-      } else {
-        for (const r of allRules) {
-          const row = document.createElement("label");
-          row.className = "q-option-label";
-          row.style.fontSize = "12px";
-          const cb = document.createElement("input");
-          cb.type = "checkbox";
-          cb.checked = r.enabled !== false && r.selected !== false;
-          cb.addEventListener("change", async () => {
-            try {
-              await api.setRuleSelection(r.canonicalPath || r.path, cb.checked);
-              emitToast(`규칙 ${cb.checked ? "활성화" : "제외"} 적용됨`, "ok");
-            } catch (err) {
-              cb.checked = !cb.checked;
-              emitToast(`규칙 변경 실패: ${err.message}`, "err");
-            }
-          });
-          const txt = document.createElement("span");
-          txt.className = "mono";
-          txt.textContent = `[${r.scope}] ${r.label || r.name || r.path}`;
-          row.append(cb, txt);
-          rulesInspectorList.appendChild(row);
-        }
-      }
+  function renderRulesInspector(rulesData) {
+    if (!rulesInspectorList) return;
+    const allRules = [
+      ...(rulesData?.globalRules || []).map((r) => ({ ...r, scope: "글로벌" })),
+      ...(rulesData?.workspaceRules || []).map((r) => ({ ...r, scope: "워크스페이스" })),
+    ];
+    rulesInspectorList.innerHTML = "";
+    if (!allRules.length) {
+      rulesInspectorList.innerHTML = `<span style="font-size:12px;color:var(--ink-3)">감지된 규칙 파일이 없습니다.</span>`;
+      return;
     }
-
-    if (skillsInspectorList) {
-      const allSkills = [
-        ...(skillsData?.globalSkills || []).map((s) => ({ ...s, scope: "글로벌" })),
-        ...(skillsData?.workspaceSkills || []).map((s) => ({ ...s, scope: "워크스페이스" })),
-      ];
-      if (!allSkills.length) {
-        skillsInspectorList.innerHTML = `<span style="font-size:12px;color:var(--ink-3)">감지된 SKILL.md 스킬이 없습니다.</span>`;
-      } else {
-        skillsInspectorList.innerHTML = allSkills
-          .map(
-            (sk) => `<div style="display:flex;justify-content:space-between;gap:8px;font-size:12px">
-              <strong class="mono">${escapeHtml(sk.name || "")}</strong>
-              <span style="color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(sk.description || sk.scope)}</span>
-            </div>`,
-          )
-          .join("");
-      }
+    for (const r of allRules) {
+      const ruleKey = r.pathKey || r.canonicalPath || r.path || "";
+      const row = document.createElement("label");
+      row.className = "q-option-label";
+      row.style.fontSize = "12px";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = r.selected !== false;
+      cb.dataset.pathKey = ruleKey;
+      cb.addEventListener("change", async () => {
+        try {
+          await api.setRuleSelection(ruleKey, cb.checked);
+          emitToast(`규칙 ${cb.checked ? "활성화" : "제외"} 적용됨`, "ok");
+        } catch (err) {
+          cb.checked = !cb.checked;
+          emitToast(`규칙 변경 실패: ${err.message}`, "err");
+        }
+      });
+      const txt = document.createElement("span");
+      txt.className = "mono";
+      txt.textContent = `[${r.scope}] ${r.label || r.name || r.path}`;
+      row.append(cb, txt);
+      rulesInspectorList.appendChild(row);
     }
   }
 
-  async function refreshSettingsInspectors() {
+  function renderSkillsInspector(skillsData) {
+    if (!skillsInspectorList) return;
+    const allSkills = [
+      ...(skillsData?.globalSkills || []).map((s) => ({ ...s, scope: "글로벌" })),
+      ...(skillsData?.workspaceSkills || []).map((s) => ({ ...s, scope: "워크스페이스" })),
+    ];
+    if (!allSkills.length) {
+      skillsInspectorList.innerHTML = `<span style="font-size:12px;color:var(--ink-3)">감지된 SKILL.md 스킬이 없습니다.</span>`;
+      return;
+    }
+    skillsInspectorList.innerHTML = allSkills
+      .map(
+        (sk) => `<div style="display:flex;justify-content:space-between;gap:8px;font-size:12px">
+          <strong class="mono">${escapeHtml(sk.name || "")}</strong>
+          <span style="color:var(--ink-3);overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(sk.description || sk.scope)}</span>
+        </div>`,
+      )
+      .join("");
+  }
+
+  function refreshSettingsInspectors() {
     const st = getState();
     const activeThread = st.threads.find((t) => t.id === st.activeThreadId);
     const ws = activeThread?.workspace_path || st.config.default_workspace || "";
-    const [rulesRes, skillsRes, subRes, oauthRes, ghRes] = await Promise.all([
-      api.getRulesStatus(ws).catch(() => null),
-      api.getSkillsStatus(ws).catch(() => null),
-      api.getSubagentModels().catch(() => null),
-      api.getOAuthStatus().catch(() => null),
-      api.getGithubStatus().catch(() => null),
-    ]);
-    if (rulesRes || skillsRes) {
-      renderRulesAndSkillsInspectors(rulesRes, skillsRes);
-    }
-    if (subRes && setSubagentModelDd) {
-      const opts = [{ value: "", label: "자동 선택 (기본)", sub: "호출 가능한 최적 모델 자동 선택" }];
-      for (const m of subRes.models || []) {
-        const id = typeof m === "string" ? m : m.id;
-        const label = typeof m === "string" ? m : m.name || m.id;
-        if (id) opts.push({ value: id, label, sub: typeof m === "object" ? m.provider || "" : "" });
-      }
-      setSubagentModelDd.setOptions(opts, subRes.configuredModel || st.config.subagent_model || "");
-    }
-    if (oauthRes) {
-      const providers = oauthRes.providers || oauthRes;
-      setState((s) => ({
-        ...s,
-        oauthProviders: {
-          openai: providers?.openai || s.oauthProviders.openai,
-          claude: providers?.claude || s.oauthProviders.claude,
-        },
-      }));
-    }
-    if (ghRes) {
-      setState((s) => ({
-        ...s,
-        githubAuth: {
-          connected: Boolean(ghRes.connected || ghRes.authenticated),
-          username: ghRes.username || ghRes.account || "",
-        },
-      }));
-    }
-    syncAuthUI(getState());
+
+    // Decoupled non-blocking panel refreshes: local Rules & Skills render immediately
+    // without waiting for external OAuth/GitHub/subagent network probes.
+    const rulesTask = api
+      .getRulesStatus(ws)
+      .then((rulesRes) => {
+        if (rulesRes) renderRulesInspector(rulesRes);
+      })
+      .catch(() => {
+        renderRulesInspector({ globalRules: [], workspaceRules: [] });
+      });
+
+    const skillsTask = api
+      .getSkillsStatus(ws)
+      .then((skillsRes) => {
+        if (skillsRes) renderSkillsInspector(skillsRes);
+      })
+      .catch(() => {
+        renderSkillsInspector({ globalSkills: [], workspaceSkills: [] });
+      });
+
+    const subTask = api
+      .getSubagentModels()
+      .then((subRes) => {
+        if (!subRes || !setSubagentModelDd) return;
+        const opts = [{ value: "", label: "자동 선택 (기본)", sub: "호출 가능한 최적 모델 자동 선택" }];
+        for (const m of subRes.models || []) {
+          const id = typeof m === "string" ? m : m.id;
+          const label = typeof m === "string" ? m : m.name || m.id;
+          if (id) opts.push({ value: id, label, sub: typeof m === "object" ? m.provider || "" : "" });
+        }
+        setSubagentModelDd.setOptions(opts, subRes.configuredModel || getState().config.subagent_model || "");
+      })
+      .catch(() => {});
+
+    const oauthTask = api
+      .getOAuthStatus()
+      .then((oauthRes) => {
+        if (!oauthRes) return;
+        const providers = oauthRes.providers || oauthRes;
+        setState((s) => ({
+          ...s,
+          oauthProviders: {
+            openai: providers?.openai || s.oauthProviders.openai,
+            claude: providers?.claude || s.oauthProviders.claude,
+          },
+        }));
+        syncAuthUI(getState());
+      })
+      .catch(() => {});
+
+    const ghTask = api
+      .getGithubStatus()
+      .then((ghRes) => {
+        if (!ghRes) return;
+        setState((s) => ({
+          ...s,
+          githubAuth: {
+            connected: Boolean(ghRes.connected || ghRes.authenticated),
+            username: ghRes.username || ghRes.account || "",
+          },
+        }));
+        syncAuthUI(getState());
+      })
+      .catch(() => {});
+
+    return Promise.allSettled([rulesTask, skillsTask, subTask, oauthTask, ghTask]);
   }
 
   function openSettings() {
@@ -573,22 +610,94 @@ export function initDialogs({
     }
   });
 
+  function hideOAuthManualBox() {
+    pendingOAuth = null;
+    if (oauthManualBox) oauthManualBox.hidden = true;
+    if (oauthManualCodeInput) oauthManualCodeInput.value = "";
+  }
+
+  function clearPendingOAuthIfConnected(providers) {
+    if (!pendingOAuth || !providers) return;
+    const p = providers[pendingOAuth.provider];
+    if (p?.connected) hideOAuthManualBox();
+  }
+
   async function connectOAuthProvider(provider) {
     try {
       const res = await api.startOAuth(provider, true);
-      emitToast(`${provider.toUpperCase()} OAuth 브라우저 승인 창을 열었습니다.`, "info", 4200);
-      if (res?.manualCodeRequired) {
-        const manual = window.prompt(`${provider.toUpperCase()} 인증 코드 또는 콜백 URL을 붙여넣으세요:`);
-        if (manual && manual.trim()) {
-          await api.exchangeOAuth(provider, manual.trim());
-          await refreshSettingsInspectors();
-          emitToast(`${provider.toUpperCase()} OAuth 연결 완료`, "ok");
+      const label = provider === "claude" ? "Claude" : "OpenAI";
+      const sessionId = res?.sessionId || "";
+      const loopbackListening = res?.loopbackListening !== false;
+      const manualFallbackSupported = res?.manualFallbackSupported !== false;
+
+      if (manualFallbackSupported || !loopbackListening) {
+        pendingOAuth = { provider, sessionId, authUrl: res?.authUrl || "" };
+        if (oauthManualTitle) oauthManualTitle.textContent = `${label} OAuth 수동 코드 완료`;
+        if (oauthManualHint) {
+          oauthManualHint.textContent = loopbackListening
+            ? "브라우저 승인 시 자동으로 연결됩니다. 자동 연결이 안 되면 콜백 URL 또는 인증 코드를 붙여넣으세요."
+            : "로컬 콜백 포트를 열 수 없어 브라우저 승인 후 콜백 URL 또는 인증 코드를 직접 붙여넣어 주세요.";
         }
+        if (oauthManualCodeInput) oauthManualCodeInput.value = "";
+        if (oauthManualBox) oauthManualBox.hidden = false;
       }
+
+      emitToast(
+        loopbackListening
+          ? `${label} OAuth 브라우저 승인 창을 열었습니다.`
+          : `${label} OAuth 브라우저 승인 후 아래 수동 코드 입력란에 붙여넣어 주세요.`,
+        "info",
+        4600,
+      );
     } catch (err) {
       emitToast(`${provider.toUpperCase()} OAuth 실패: ${err.message}`, "err");
     }
   }
+
+  oauthManualSubmitBtn?.addEventListener("click", async () => {
+    if (!pendingOAuth) return;
+    const raw = (oauthManualCodeInput?.value || "").trim();
+    if (!raw) {
+      emitToast("인증 코드 또는 콜백 URL을 입력해 주세요.", "err");
+      oauthManualCodeInput?.focus();
+      return;
+    }
+    const { provider, sessionId } = pendingOAuth;
+    oauthManualSubmitBtn.disabled = true;
+    try {
+      const res = await api.exchangeOAuth(provider, raw, sessionId);
+      const providers = res?.status?.providers || res?.providers;
+      if (providers) {
+        setState((s) => ({
+          ...s,
+          oauthProviders: {
+            openai: providers?.openai || s.oauthProviders.openai,
+            claude: providers?.claude || s.oauthProviders.claude,
+          },
+        }));
+      }
+      hideOAuthManualBox();
+      syncAuthUI(getState());
+      api
+        .refreshModels()
+        .then((cat) => {
+          if (Array.isArray(cat?.chatModels) && cat.chatModels.length) {
+            setState((s) => ({
+              ...s,
+              config: { ...s.config, models: cat.chatModels },
+            }));
+          }
+        })
+        .catch(() => {});
+      emitToast(`${provider === "claude" ? "Claude" : "OpenAI"} OAuth 연결 완료`, "ok");
+    } catch (err) {
+      emitToast(`수동 OAuth 코드 교환 실패: ${err.message}`, "err");
+    } finally {
+      oauthManualSubmitBtn.disabled = false;
+    }
+  });
+
+  oauthManualCancelBtn?.addEventListener("click", hideOAuthManualBox);
 
   openaiOAuthBtn?.addEventListener("click", () => connectOAuthProvider("openai"));
   claudeOAuthBtn?.addEventListener("click", () => connectOAuthProvider("claude"));
@@ -706,5 +815,6 @@ export function initDialogs({
     openOnboardingIfNeeded,
     syncThemeButtons,
     syncAuthUI,
+    clearPendingOAuthIfConnected,
   };
 }

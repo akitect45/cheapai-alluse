@@ -899,6 +899,40 @@ function handleSseEvent(ev) {
     return;
   }
 
+  if (type === "oauth_updated") {
+    const prevProviders = getState().oauthProviders || {};
+    const providers = ev.providers || ev;
+    const nextOpenai = providers?.openai || prevProviders.openai;
+    const nextClaude = providers?.claude || prevProviders.claude;
+    setState((s) => ({
+      ...s,
+      oauthProviders: {
+        openai: nextOpenai,
+        claude: nextClaude,
+      },
+    }));
+    dialogsApi.syncAuthUI(getState());
+    dialogsApi.clearPendingOAuthIfConnected({ openai: nextOpenai, claude: nextClaude });
+    const newlyConnected = [];
+    if (!prevProviders?.openai?.connected && nextOpenai?.connected) newlyConnected.push("OpenAI");
+    if (!prevProviders?.claude?.connected && nextClaude?.connected) newlyConnected.push("Claude");
+    if (newlyConnected.length) {
+      emitToast(`${newlyConnected.join(" / ")} OAuth 연결 완료`, "ok", 3400);
+    }
+    api
+      .refreshModels()
+      .then((cat) => {
+        if (Array.isArray(cat?.chatModels) && cat.chatModels.length) {
+          setState((s) => ({
+            ...s,
+            config: { ...s.config, models: cat.chatModels },
+          }));
+        }
+      })
+      .catch(() => {});
+    return;
+  }
+
   if (type === "browser_update") {
     // Respect AllUse background-browser no-autoopen policy (cbab2c7/33501b5):
     // update browser state cleanly without forcibly popping open a closed canvas.

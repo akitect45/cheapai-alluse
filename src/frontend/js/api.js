@@ -126,10 +126,13 @@ export const api = {
       method: "POST",
       body: { open_browser: openBrowser },
     }),
-  exchangeOAuth: (provider, codeOrUrl) =>
+  exchangeOAuth: (provider, codeOrUrl, sessionId = "") =>
     request(`/api/oauth/${encodeURIComponent(provider)}/exchange`, {
       method: "POST",
-      body: { input: codeOrUrl, code: codeOrUrl },
+      body: {
+        code: codeOrUrl,
+        ...(sessionId ? { sessionId } : {}),
+      },
     }),
   refreshOAuth: (provider) =>
     request(`/api/oauth/${encodeURIComponent(provider)}/refresh`, { method: "POST", body: {} }),
@@ -144,8 +147,8 @@ export const api = {
   // Rules, Skills & Subagent Model Defaults
   getRulesStatus: (workspace = "") =>
     request(`/api/rules/status${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
-  setRuleSelection: (path, enabled) =>
-    request("/api/rules/selection", { method: "POST", body: { path, enabled: Boolean(enabled) } }),
+  setRuleSelection: (pathKey, selected) =>
+    request("/api/rules/selection", { method: "POST", body: { pathKey, selected: Boolean(selected) } }),
   getSkillsStatus: (workspace = "") =>
     request(`/api/skills/status${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
   getSubagentModels: () => request("/api/subagents/models"),
