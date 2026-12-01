@@ -38,6 +38,8 @@ pub struct LlmUsageStats {
     pub output_tokens: u64,
     pub cache_read_tokens: u64,
     pub cache_creation_tokens: u64,
+    #[serde(default)]
+    pub context_tokens: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1095,6 +1097,7 @@ fn build_chat_completions_request_body(
         "model": model_id,
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
     });
 
     if !tools.is_empty() {
@@ -2095,6 +2098,12 @@ impl<'a, F: FnMut(StreamDelta)> SseStreamState<'a, F> {
                         if let Some(v) = u.get("cache_creation_input_tokens").and_then(|n| n.as_u64()) {
                             self.out.usage.cache_creation_tokens = v;
                         }
+                        self.out.usage.context_tokens = self
+                            .out
+                            .usage
+                            .input_tokens
+                            .saturating_add(self.out.usage.cache_read_tokens)
+                            .saturating_add(self.out.usage.cache_creation_tokens);
                     }
                 }
             }
@@ -2177,6 +2186,15 @@ impl<'a, F: FnMut(StreamDelta)> SseStreamState<'a, F> {
                             self.out.usage.cache_read_tokens = v;
                         }
                     }
+                    let anth_ctx = self
+                        .out
+                        .usage
+                        .input_tokens
+                        .saturating_add(self.out.usage.cache_read_tokens)
+                        .saturating_add(self.out.usage.cache_creation_tokens);
+                    if anth_ctx > 0 {
+                        self.out.usage.context_tokens = anth_ctx;
+                    }
                 }
                 if val
                     .get("delta")
@@ -2208,6 +2226,42 @@ impl<'a, F: FnMut(StreamDelta)> SseStreamState<'a, F> {
 
         if let Some(m) = val.get("model").and_then(|v| v.as_str()) {
             self.out.model = m.to_string();
+        }
+
+        // OpenAI Chat Completions streaming/non-streaming usage accounting
+        if let Some(u) = val.get("usage").filter(|v| v.is_object()) {
+            if let Some(v) = u
+                .get("prompt_tokens")
+                .or_else(|| u.get("input_tokens"))
+                .and_then(|n| n.as_u64())
+            {
+                if v > 0 {
+                    self.out.usage.input_tokens = v;
+                }
+            }
+            if let Some(v) = u
+                .get("completion_tokens")
+                .or_else(|| u.get("output_tokens"))
+                .and_then(|n| n.as_u64())
+            {
+                if v > 0 {
+                    self.out.usage.output_tokens = v;
+                }
+            }
+            if let Some(v) = u
+                .pointer("/prompt_tokens_details/cached_tokens")
+                .or_else(|| u.pointer("/input_tokens_details/cached_tokens"))
+                .or_else(|| u.get("cache_read_input_tokens"))
+                .and_then(|n| n.as_u64())
+            {
+                if v > 0 {
+                    self.out.usage.cache_read_tokens = v;
+                }
+            }
+            let ctx = self.out.usage.input_tokens.max(self.out.usage.cache_read_tokens);
+            if ctx > 0 {
+                self.out.usage.context_tokens = ctx;
+            }
         }
 
         if let Some(choices) = val.get("choices").and_then(|v| v.as_array()) {
@@ -2555,6 +2609,10 @@ impl<'a, F: FnMut(StreamDelta)> SseStreamState<'a, F> {
                         .and_then(|n| n.as_u64())
                     {
                         self.out.usage.cache_read_tokens = v;
+                    }
+                    let resp_ctx = self.out.usage.input_tokens.max(self.out.usage.cache_read_tokens);
+                    if resp_ctx > 0 {
+                        self.out.usage.context_tokens = resp_ctx;
                     }
                 }
 
@@ -4766,9 +4824,31 @@ mod error_redaction_tests {
         assert_eq!(st.out.usage.output_tokens, 85);
         assert_eq!(st.out.usage.cache_read_tokens, 900);
         assert_eq!(st.out.usage.cache_creation_tokens, 300);
+        assert_eq!(st.out.usage.context_tokens, 2400);
         let tc = st.tc_builders.get(&2).unwrap();
         assert_eq!(tc.0, "toolu_9");
         assert_eq!(tc.1, "fs_read_file");
         assert_eq!(tc.2, "{\"path\":\"README.md\"}");
+    }
+
+    #[test]
+    fn openai_chat_stream_usage_parses_prompt_cached_and_completion_tokens() {
+        let mut deltas = Vec::new();
+        let mut st = SseStreamState::new("gpt-6-astra".to_string(), "", |d| deltas.push(d));
+        let lines = [
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-6-astra\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"안녕\"}}]}",
+            "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-6-astra\",\"choices\":[],\"usage\":{\"prompt_tokens\":14500,\"completion_tokens\":320,\"prompt_tokens_details\":{\"cached_tokens\":10200}}}",
+            "data: [DONE]",
+        ];
+        for ln in lines {
+            if st.process_line(ResolvedApiStyle::ChatCompletions, ln) {
+                break;
+            }
+        }
+        assert_eq!(st.out.content, "안녕");
+        assert_eq!(st.out.usage.input_tokens, 14500);
+        assert_eq!(st.out.usage.output_tokens, 320);
+        assert_eq!(st.out.usage.cache_read_tokens, 10200);
+        assert_eq!(st.out.usage.context_tokens, 14500);
     }
 }

@@ -380,10 +380,13 @@ fn default_model_infos_for(provider: OAuthProvider) -> Vec<crate::config::ModelI
                 let name = id.strip_prefix("openai-oauth/").unwrap_or(id);
                 crate::config::ModelInfo {
                     id: id.to_string(),
-                    name: format!("{name} (OpenAI OAuth)"),
+                    name: name.to_string(),
                     provider: "openai-oauth".to_string(),
+                    owned_by: "openai".to_string(),
                     reasoning: !name.contains("4.1"),
                     variants: oauth_variants_all(),
+                    default_effort: "high".to_string(),
+                    effort_locked: false,
                     context_limit: 272_000,
                     output_limit: 32_768,
                 }
@@ -396,10 +399,13 @@ fn default_model_infos_for(provider: OAuthProvider) -> Vec<crate::config::ModelI
                 let name = id.strip_prefix("claude-oauth/").unwrap_or(id);
                 crate::config::ModelInfo {
                     id: id.to_string(),
-                    name: format!("{name} (Claude OAuth)"),
+                    name: name.to_string(),
                     provider: "claude-oauth".to_string(),
+                    owned_by: "anthropic".to_string(),
                     reasoning: true,
                     variants: oauth_variants_all(),
+                    default_effort: "high".to_string(),
+                    effort_locked: false,
                     context_limit: 200_000,
                     output_limit: 16_384,
                 }
@@ -650,10 +656,13 @@ async fn fetch_connected_catalog_models(include_defaults: bool) -> Vec<crate::co
                                             }
                                             oa_models.push(crate::config::ModelInfo {
                                                 id: full_id,
-                                                name: format!("{disp} (OpenAI OAuth)"),
+                                                name: disp.to_string(),
                                                 provider: "openai-oauth".to_string(),
+                                                owned_by: "openai".to_string(),
                                                 reasoning: !raw_id.contains("4.1"),
                                                 variants,
+                                                default_effort: "high".to_string(),
+                                                effort_locked: false,
                                                 context_limit: ctx_limit,
                                                 output_limit: 32_768,
                                             });
@@ -735,10 +744,13 @@ async fn fetch_connected_catalog_models(include_defaults: bool) -> Vec<crate::co
                                                 .unwrap_or(raw_id);
                                             cl_models.push(crate::config::ModelInfo {
                                                 id: full_id,
-                                                name: format!("{disp} (Claude OAuth)"),
+                                                name: disp.to_string(),
                                                 provider: "claude-oauth".to_string(),
+                                                owned_by: "anthropic".to_string(),
                                                 reasoning: true,
                                                 variants: oauth_variants_all(),
+                                                default_effort: "high".to_string(),
+                                                effort_locked: false,
                                                 context_limit: 200_000,
                                                 output_limit: 16_384,
                                             });

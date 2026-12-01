@@ -283,8 +283,14 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub provider: String,
+    #[serde(default)]
+    pub owned_by: String,
     pub reasoning: bool,
     pub variants: Vec<String>,
+    #[serde(default)]
+    pub default_effort: String,
+    #[serde(default)]
+    pub effort_locked: bool,
     pub context_limit: u64,
     pub output_limit: u64,
 }
@@ -314,8 +320,12 @@ pub struct AppConfig {
     pub video_save_dir: String,
     #[serde(default = "default_image_model")]
     pub default_image_model: String,
+    #[serde(default)]
+    pub default_image_model_pinned: bool,
     #[serde(default = "default_video_model")]
     pub default_video_model: String,
+    #[serde(default)]
+    pub default_video_model_pinned: bool,
     #[serde(default = "default_ai_self_heal_enabled")]
     pub ai_self_heal_enabled: bool,
     #[serde(default = "default_artex_enabled")]
@@ -413,7 +423,9 @@ impl Default for AppConfig {
             image_save_dir: default_image_save_dir(),
             video_save_dir: default_video_save_dir(),
             default_image_model: default_image_model(),
+            default_image_model_pinned: false,
             default_video_model: default_video_model(),
+            default_video_model_pinned: false,
             ai_self_heal_enabled: DEFAULT_AI_SELF_HEAL_ENABLED,
             artex_enabled: true,
             auto_load_user_rules: true,
@@ -715,8 +727,11 @@ pub fn default_cheapai_models() -> Vec<ModelInfo> {
             id: "gpt-6-astra".into(),
             name: "GPT-6 Astra".into(),
             provider: DEFAULT_PROVIDER.into(),
+            owned_by: "openai".into(),
             reasoning: true,
             variants: variants.clone(),
+            default_effort: "high".into(),
+            effort_locked: false,
             context_limit: 1_000_000,
             output_limit: 128_000,
         },
@@ -724,8 +739,11 @@ pub fn default_cheapai_models() -> Vec<ModelInfo> {
             id: "gpt-6.1-sol".into(),
             name: "GPT-6.1 Sol".into(),
             provider: DEFAULT_PROVIDER.into(),
+            owned_by: "openai".into(),
             reasoning: true,
             variants: variants.clone(),
+            default_effort: "high".into(),
+            effort_locked: false,
             context_limit: 1_000_000,
             output_limit: 128_000,
         },
@@ -733,8 +751,11 @@ pub fn default_cheapai_models() -> Vec<ModelInfo> {
             id: "claude-opus-5-5".into(),
             name: "Claude Opus 5.5".into(),
             provider: DEFAULT_PROVIDER.into(),
+            owned_by: "anthropic".into(),
             reasoning: true,
             variants: variants.clone(),
+            default_effort: "high".into(),
+            effort_locked: false,
             context_limit: 1_000_000,
             output_limit: 128_000,
         },
@@ -742,8 +763,11 @@ pub fn default_cheapai_models() -> Vec<ModelInfo> {
             id: "claude-fable-5-1".into(),
             name: "Claude Fable 5.1".into(),
             provider: DEFAULT_PROVIDER.into(),
+            owned_by: "anthropic".into(),
             reasoning: true,
             variants: variants.clone(),
+            default_effort: "high".into(),
+            effort_locked: false,
             context_limit: 1_000_000,
             output_limit: 128_000,
         },
@@ -751,8 +775,11 @@ pub fn default_cheapai_models() -> Vec<ModelInfo> {
             id: "gemini-4-argon".into(),
             name: "Gemini 4 Argon".into(),
             provider: DEFAULT_PROVIDER.into(),
+            owned_by: "google".into(),
             reasoning: true,
             variants: variants.clone(),
+            default_effort: "high".into(),
+            effort_locked: false,
             context_limit: 2_000_000,
             output_limit: 128_000,
         },
@@ -760,8 +787,11 @@ pub fn default_cheapai_models() -> Vec<ModelInfo> {
             id: "grok-4.7".into(),
             name: "Grok 4.7".into(),
             provider: DEFAULT_PROVIDER.into(),
+            owned_by: "xai".into(),
             reasoning: true,
             variants,
+            default_effort: "high".into(),
+            effort_locked: false,
             context_limit: 1_000_000,
             output_limit: 128_000,
         },
@@ -1189,6 +1219,26 @@ impl AppConfig {
 
         self.web_origin = sanitize_public_web_origin(&self.web_origin);
 
+        for m in &mut self.models {
+            // Strip legacy "(OPENAI · $8/$40)" suffix cached in older config.json files
+            if let Some(open_idx) = m.name.rfind(" (") {
+                if m.name.ends_with(')') {
+                    let inner = &m.name[open_idx + 2..m.name.len() - 1];
+                    if inner.contains('$') || inner.contains(" · ") {
+                        if m.owned_by.trim().is_empty() {
+                            if let Some(first_part) = inner.split(" · ").next() {
+                                let cand = first_part.trim();
+                                if !cand.is_empty() && !cand.starts_with('$') && !cand.eq_ignore_ascii_case("PRO") {
+                                    m.owned_by = cand.to_ascii_lowercase();
+                                }
+                            }
+                        }
+                        m.name = m.name[..open_idx].trim().to_string();
+                    }
+                }
+            }
+        }
+
         if let Some(existing_id) = self
             .models
             .iter()
@@ -1201,8 +1251,9 @@ impl AppConfig {
                 0,
                 ModelInfo {
                     id: self.model.clone(),
-                    name: format!("{} (Custom)", self.model),
+                    name: self.model.clone(),
                     provider: self.provider_name.clone(),
+                    owned_by: String::new(),
                     reasoning: true,
                     variants: vec![
                         "low".to_string(),
@@ -1210,6 +1261,8 @@ impl AppConfig {
                         "high".to_string(),
                         "xhigh".to_string(),
                     ],
+                    default_effort: "high".to_string(),
+                    effort_locked: false,
                     context_limit: 1_000_000,
                     output_limit: 128_000,
                 },
@@ -1510,8 +1563,11 @@ impl AppConfig {
                         id: clean_m_id,
                         name,
                         provider: prov_id.clone(),
+                        owned_by: String::new(),
                         reasoning,
                         variants,
+                        default_effort: String::new(),
+                        effort_locked: false,
                         context_limit,
                         output_limit,
                     });
@@ -2872,6 +2928,7 @@ mod credential_security_tests {
                 variants: vec!["high".to_string()],
                 context_limit: 400_000,
                 output_limit: 128_000,
+                ..Default::default()
             },
             super::ModelInfo {
                 id: "claude-sonnet-4-6".to_string(),
@@ -2881,6 +2938,7 @@ mod credential_security_tests {
                 variants: vec!["high".to_string()],
                 context_limit: 200_000,
                 output_limit: 16_384,
+                ..Default::default()
             },
         ];
         let extra = vec![
@@ -2892,6 +2950,7 @@ mod credential_security_tests {
                 variants: vec!["xhigh".to_string()],
                 context_limit: 272_000,
                 output_limit: 32_768,
+                ..Default::default()
             },
             super::ModelInfo {
                 id: "openai-oauth/gpt-5.4".to_string(),
@@ -2901,6 +2960,7 @@ mod credential_security_tests {
                 variants: vec!["xhigh".to_string()],
                 context_limit: 272_000,
                 output_limit: 32_768,
+                ..Default::default()
             },
             super::ModelInfo {
                 id: "claude-oauth/claude-sonnet-4-6".to_string(),
@@ -2910,6 +2970,7 @@ mod credential_security_tests {
                 variants: vec!["xhigh".to_string()],
                 context_limit: 200_000,
                 output_limit: 16_384,
+                ..Default::default()
             },
         ];
         let merged = super::merge_models_preserving_composite(base, extra);

@@ -364,6 +364,8 @@ fn config_with_patch(cfg: &AppConfig, mut patch: Value) -> Result<AppConfig> {
             "auto_load_user_rules",
             "github_auto_refresh",
             "onboarding_completed",
+            "default_image_model_pinned",
+            "default_video_model_pinned",
         ] {
             if let Some(b) = json_opt_bool(patch_obj.get(bool_key)) {
                 patch_obj.insert(bool_key.to_string(), json!(b));
@@ -443,8 +445,9 @@ fn config_with_patch(cfg: &AppConfig, mut patch: Value) -> Result<AppConfig> {
                 0,
                 crate::config::ModelInfo {
                     id: updated.model.clone(),
-                    name: format!("{} (Custom)", updated.model),
+                    name: updated.model.clone(),
                     provider: updated.provider_name.clone(),
+                    owned_by: String::new(),
                     reasoning: true,
                     variants: vec![
                         "low".to_string(),
@@ -452,6 +455,8 @@ fn config_with_patch(cfg: &AppConfig, mut patch: Value) -> Result<AppConfig> {
                         "high".to_string(),
                         "xhigh".to_string(),
                     ],
+                    default_effort: "high".to_string(),
+                    effort_locked: false,
                     context_limit: 1_000_000,
                     output_limit: 128_000,
                 },
@@ -1260,6 +1265,14 @@ async fn handle_connection(mut stream: TcpStream) -> Result<()> {
         return serve_media_thumbnail(&mut stream, &asset_id).await;
     }
 
+    if method == "GET" && path == "/api/files/raw" {
+        let q = parse_query(query_str);
+        let raw_path = q.get("path").map(|s| s.as_str()).unwrap_or("");
+        let ws_hint = q.get("workspace").map(|s| s.as_str());
+        return serve_allowed_file_raw(&mut stream, raw_path, ws_hint, head.range_header.as_deref())
+            .await;
+    }
+
     let body_val: Value = if body_bytes.is_empty() {
         json!({})
     } else {
@@ -1771,6 +1784,346 @@ async fn serve_local_media_file(
     Ok(())
 }
 
+fn allowed_preview_roots(ws_hint: Option<&str>) -> Vec<std::path::PathBuf> {
+    let cfg = get_config();
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut push_dir = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let expanded = crate::config::expand_tilde_path(trimmed);
+        if let Ok(canon) = std::fs::canonicalize(&expanded) {
+            if canon.is_dir() && !roots.iter().any(|r| r == &canon) {
+                roots.push(canon);
+            }
+        }
+    };
+    if let Some(w) = ws_hint {
+        push_dir(w);
+    }
+    push_dir(&cfg.default_workspace);
+    push_dir(&crate::config::project_root_dir().to_string_lossy());
+    push_dir(&cfg.image_save_dir);
+    push_dir(&cfg.video_save_dir);
+    push_dir(&crate::config::data_dir().to_string_lossy());
+    if let Some(parent) = crate::config::project_root_dir().parent() {
+        if parent.join("AGENTS.md").exists() || parent.join("cheapai-alluse").is_dir() {
+            push_dir(&parent.to_string_lossy());
+        }
+    }
+    roots
+}
+
+fn normalize_preview_request_path(raw: &str) -> String {
+    let decoded = urlencoding::decode(raw.trim())
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| raw.trim().to_string());
+    let mut s = decoded.trim().to_string();
+    if let Some(rest) = s.strip_prefix("file:///") {
+        s = rest.to_string();
+    } else if let Some(rest) = s.strip_prefix("file://") {
+        s = rest.to_string();
+    }
+    if let Some(idx) = s.find('#') {
+        s.truncate(idx);
+    }
+    if cfg!(windows) && s.starts_with('/') && s.as_bytes().get(2) == Some(&b':') {
+        s = s[1..].to_string();
+    }
+    s.trim().to_string()
+}
+
+fn bounded_find_file_in_roots(roots: &[std::path::PathBuf], target_rel: &str) -> Option<std::path::PathBuf> {
+    let clean = target_rel.replace('\\', "/");
+    let clean_trim = clean.trim_start_matches("./").trim_start_matches('/');
+    if clean_trim.is_empty() || clean_trim.contains("..") {
+        return None;
+    }
+    for root in roots {
+        for cand in [
+            root.join(clean_trim),
+            root.join("src").join(clean_trim),
+            root.join("src").join("frontend").join(clean_trim),
+            root.join("src").join("frontend").join("js").join(clean_trim),
+            root.join("src").join("frontend").join("styles").join(clean_trim),
+            root.join("public").join(clean_trim),
+            root.join("backend").join(clean_trim),
+        ] {
+            if cand.is_file() {
+                if let Ok(canon) = std::fs::canonicalize(&cand) {
+                    if canon.starts_with(root) {
+                        return Some(canon);
+                    }
+                }
+            }
+        }
+    }
+    let want_suffix = clean_trim.to_ascii_lowercase();
+    for root in roots {
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((root.clone(), 0usize));
+        let mut visited_dirs = 0usize;
+        while let Some((dir, depth)) = queue.pop_front() {
+            if depth > 5 || visited_dirs > 420 {
+                break;
+            }
+            visited_dirs += 1;
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if p.is_dir() {
+                    if matches!(
+                        name.as_str(),
+                        ".git" | "node_modules" | "target" | "dist" | "build" | ".next" | ".venv"
+                    ) {
+                        continue;
+                    }
+                    queue.push_back((p, depth + 1));
+                } else if p.is_file() {
+                    let norm = p.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+                    let name_low = name.to_ascii_lowercase();
+                    if name_low == want_suffix || norm.ends_with(&format!("/{want_suffix}")) {
+                        if let Ok(canon) = std::fs::canonicalize(&p) {
+                            if canon.starts_with(root) {
+                                return Some(canon);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_allowed_preview_file(raw_path: &str, ws_hint: Option<&str>) -> Result<std::path::PathBuf> {
+    let clean = normalize_preview_request_path(raw_path);
+    if clean.is_empty() {
+        anyhow::bail!("파일 경로가 비어 있습니다.");
+    }
+    let roots = allowed_preview_roots(ws_hint);
+    let candidate = std::path::PathBuf::from(crate::config::expand_tilde_path(&clean));
+
+    if candidate.is_absolute() && candidate.is_file() {
+        let canon = std::fs::canonicalize(&candidate)?;
+        if roots.iter().any(|r| canon.starts_with(r)) {
+            return Ok(canon);
+        }
+        if let Ok(assets) = crate::db::list_media_assets(None, false, 500) {
+            if assets.iter().any(|a| {
+                std::fs::canonicalize(crate::config::expand_tilde_path(&a.file_path))
+                    .map(|ap| ap == canon)
+                    .unwrap_or(false)
+            }) {
+                return Ok(canon);
+            }
+        }
+        anyhow::bail!("허용된 워크스페이스 또는 미디어 폴더 외부 파일은 미리볼 수 없습니다.");
+    }
+
+    if let Some(found) = bounded_find_file_in_roots(&roots, &clean) {
+        return Ok(found);
+    }
+
+    anyhow::bail!("파일을 찾을 수 없습니다: {clean}")
+}
+
+fn preview_media_mime(path: &std::path::Path) -> Option<(&'static str, &'static str)> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some(("image", "image/png")),
+        "jpg" | "jpeg" => Some(("image", "image/jpeg")),
+        "webp" => Some(("image", "image/webp")),
+        "gif" => Some(("image", "image/gif")),
+        "svg" => Some(("image", "image/svg+xml")),
+        "bmp" => Some(("image", "image/bmp")),
+        "ico" => Some(("image", "image/x-icon")),
+        "mp4" | "m4v" => Some(("video", "video/mp4")),
+        "webm" => Some(("video", "video/webm")),
+        "mov" | "qt" => Some(("video", "video/quicktime")),
+        _ => None,
+    }
+}
+
+fn preview_code_language(path: &std::path::Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => "rust",
+        "js" | "mjs" | "cjs" => "javascript",
+        "ts" | "mts" => "typescript",
+        "tsx" => "tsx",
+        "jsx" => "jsx",
+        "py" => "python",
+        "go" => "go",
+        "css" | "scss" => "css",
+        "html" | "htm" => "html",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" | "markdown" => "markdown",
+        "sql" => "sql",
+        "sh" | "bash" => "bash",
+        "ps1" => "powershell",
+        "c" | "h" => "c",
+        "cpp" | "hpp" => "cpp",
+        "java" => "java",
+        "cs" => "csharp",
+        _ => "text",
+    }
+}
+
+async fn serve_allowed_file_raw(
+    stream: &mut TcpStream,
+    raw_path: &str,
+    ws_hint: Option<&str>,
+    range_header: Option<&str>,
+) -> Result<()> {
+    let Ok(canon) = resolve_allowed_preview_file(raw_path, ws_hint) else {
+        return write_json_response(
+            stream,
+            404,
+            &json!({"ok": false, "error": "파일을 찾을 수 없거나 허용된 경로가 아닙니다."}),
+        )
+        .await;
+    };
+    let Ok(bytes) = std::fs::read(&canon) else {
+        return write_json_response(stream, 404, &json!({"ok": false, "error": "파일을 읽을 수 없습니다."}))
+            .await;
+    };
+    let total = bytes.len();
+    let content_type = preview_media_mime(&canon)
+        .map(|(_, mime)| mime)
+        .unwrap_or("text/plain; charset=utf-8");
+
+    if let Some(r_hdr) = range_header {
+        if let Some(spec) = r_hdr.trim().strip_prefix("bytes=") {
+            let first_range = spec.split(',').next().unwrap_or(spec).trim();
+            if let Some((start_s, end_s)) = first_range.split_once('-') {
+                let start = start_s.trim().parse::<usize>().ok();
+                if let Some(s) = start {
+                    let e = end_s
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .unwrap_or_else(|| total.saturating_sub(1))
+                        .min(total.saturating_sub(1));
+                    if total > 0 && s < total && s <= e {
+                        let slice = &bytes[s..=e];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                            slice.len()
+                        );
+                        write_http_bytes(stream, hdr.as_bytes()).await?;
+                        write_http_bytes(stream, slice).await?;
+                        stream.flush().await?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nCache-Control: no-store\r\nCross-Origin-Resource-Policy: same-origin\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n"
+    );
+    write_http_bytes(stream, hdr.as_bytes()).await?;
+    write_http_bytes(stream, &bytes).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn build_file_preview_payload(raw_path: &str, ws_hint: Option<&str>) -> Result<Value> {
+    let canon = resolve_allowed_preview_file(raw_path, ws_hint)?;
+    let meta = std::fs::metadata(&canon)?;
+    let size_bytes = meta.len();
+    let name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file")
+        .to_string();
+    let display_path = canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .replace('\\', "/");
+    let breadcrumbs: Vec<String> = display_path
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(String::from)
+        .collect();
+
+    if let Some((kind, mime)) = preview_media_mime(&canon) {
+        let mut raw_url = format!("/api/files/raw?path={}", urlencoding::encode(&display_path));
+        if let Some(ws) = ws_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            raw_url.push_str("&workspace=");
+            raw_url.push_str(&urlencoding::encode(ws));
+        }
+        return Ok(json!({
+            "ok": true,
+            "kind": kind,
+            "mime": mime,
+            "name": name,
+            "path": display_path,
+            "breadcrumbs": breadcrumbs,
+            "size_bytes": size_bytes,
+            "media_url": raw_url,
+        }));
+    }
+
+    const MAX_PREVIEW_BYTES: usize = 512 * 1024;
+    use std::io::Read as _;
+    let file = std::fs::File::open(&canon)?;
+    let mut raw_bytes = Vec::with_capacity((size_bytes as usize).min(MAX_PREVIEW_BYTES + 1));
+    file.take((MAX_PREVIEW_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)?;
+    let truncated = raw_bytes.len() > MAX_PREVIEW_BYTES;
+    if truncated {
+        raw_bytes.truncate(MAX_PREVIEW_BYTES);
+    }
+    let sample_len = raw_bytes.len().min(8192);
+    if raw_bytes[..sample_len].contains(&0u8) {
+        return Ok(json!({
+            "ok": true,
+            "kind": "binary",
+            "name": name,
+            "path": display_path,
+            "breadcrumbs": breadcrumbs,
+            "size_bytes": size_bytes,
+            "message": "바이너리 파일은 텍스트 미리보기를 지원하지 않습니다.",
+        }));
+    }
+    let content = String::from_utf8_lossy(&raw_bytes).into_owned();
+    let line_count = content.lines().count();
+    Ok(json!({
+        "ok": true,
+        "kind": "code",
+        "language": preview_code_language(&canon),
+        "name": name,
+        "path": display_path,
+        "breadcrumbs": breadcrumbs,
+        "size_bytes": size_bytes,
+        "line_count": line_count,
+        "truncated": truncated,
+        "content": content,
+    }))
+}
+
 async fn write_json_response(stream: &mut TcpStream, status: u16, val: &Value) -> Result<()> {
     let s = serde_json::to_string(val)?;
     let bytes = s.as_bytes();
@@ -1851,7 +2204,9 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                     "image_save_dir": cfg.image_save_dir,
                     "video_save_dir": cfg.video_save_dir,
                     "default_image_model": cfg.default_image_model,
+                    "default_image_model_pinned": cfg.default_image_model_pinned,
                     "default_video_model": cfg.default_video_model,
+                    "default_video_model_pinned": cfg.default_video_model_pinned,
                     "ai_self_heal_enabled": cfg.ai_self_heal_enabled,
                     "artex_enabled": cfg.artex_enabled,
                     "auto_load_user_rules": cfg.auto_load_user_rules,
@@ -1926,7 +2281,9 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                 "image_save_dir": updated.image_save_dir,
                 "video_save_dir": updated.video_save_dir,
                 "default_image_model": updated.default_image_model,
+                "default_image_model_pinned": updated.default_image_model_pinned,
                 "default_video_model": updated.default_video_model,
+                "default_video_model_pinned": updated.default_video_model_pinned,
                 "max_steps": updated.max_steps,
                 "screenshot_max_dim": updated.screenshot_max_dim,
                 "ai_self_heal_enabled": updated.ai_self_heal_enabled,
@@ -1979,7 +2336,9 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                 "image_save_dir": updated.image_save_dir,
                 "video_save_dir": updated.video_save_dir,
                 "default_image_model": updated.default_image_model,
+                "default_image_model_pinned": updated.default_image_model_pinned,
                 "default_video_model": updated.default_video_model,
+                "default_video_model_pinned": updated.default_video_model_pinned,
                 "max_steps": updated.max_steps,
                 "screenshot_max_dim": updated.screenshot_max_dim,
                 "ai_self_heal_enabled": updated.ai_self_heal_enabled,
@@ -2005,7 +2364,32 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
             crate::llm::validate_api_style(api_style)?;
             let raw_base = body.get("base_url").and_then(|v| v.as_str()).unwrap_or("");
             let raw_key = body.get("api_key").and_then(|v| v.as_str()).unwrap_or("");
-            let (base, key) = api_test_credentials(&cfg, raw_base, raw_key)?;
+            let (base, key) = match api_test_credentials(&cfg, raw_base, raw_key) {
+                Ok(pair) => pair,
+                Err(orig_err) => {
+                    let cand_base = crate::config::normalize_llm_base_url(if raw_base.trim().is_empty() {
+                        &cfg.base_url
+                    } else {
+                        raw_base
+                    });
+                    let base_low = cand_base.to_ascii_lowercase();
+                    if crate::config::is_masked_api_key(raw_key)
+                        && base_low.starts_with("https://api.openai.com")
+                        && crate::oauth::is_provider_connected(crate::oauth::OAuthProvider::Openai)
+                    {
+                        let rec = crate::oauth::get_valid_token(crate::oauth::OAuthProvider::Openai).await?;
+                        (cand_base, rec.access_token)
+                    } else if crate::config::is_masked_api_key(raw_key)
+                        && base_low.starts_with("https://api.anthropic.com")
+                        && crate::oauth::is_provider_connected(crate::oauth::OAuthProvider::Claude)
+                    {
+                        let rec = crate::oauth::get_valid_token(crate::oauth::OAuthProvider::Claude).await?;
+                        (cand_base, rec.access_token)
+                    } else {
+                        return Err(orig_err);
+                    }
+                }
+            };
             let models_url = format!("{base}/models");
             let client = reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -2883,6 +3267,12 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                 "ok": true,
                 "questions": crate::interactive::list_pending_questions(tid),
             }))
+        }
+
+        ("GET", "/api/files/preview") => {
+            let raw_path = q.get("path").map(|s| s.as_str()).unwrap_or("");
+            let ws_hint = q.get("workspace").map(|s| s.as_str());
+            build_file_preview_payload(raw_path, ws_hint)
         }
 
         ("POST", "/api/questions/respond") => {
@@ -7695,5 +8085,96 @@ mod http_security_tests {
             assert_eq!(get_config().permission_mode, expected);
         }
         let _ = route_api("POST", "/api/config", "", json!({ "permission_mode": orig })).await;
+    }
+
+    #[tokio::test]
+    async fn file_preview_and_media_model_choice_routes_work() {
+        let preview = route_api(
+            "GET",
+            "/api/files/preview",
+            "path=oauth.rs",
+            json!({}),
+        )
+        .await
+        .expect("GET /api/files/preview oauth.rs");
+        assert_eq!(preview["ok"], true);
+        assert_eq!(preview["kind"], "code");
+        assert_eq!(preview["language"], "rust");
+        assert!(preview["content"].as_str().unwrap_or("").contains("OAuthProvider"));
+
+        let blocked = route_api(
+            "GET",
+            "/api/files/preview",
+            "path=C:/Windows/System32/drivers/etc/hosts",
+            json!({}),
+        )
+        .await;
+        assert!(blocked.is_err());
+
+        let tmp_bin = std::env::temp_dir().join(format!(
+            "alluse_preview_bin_{}.bin",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::write(&tmp_bin, b"\x7fELF\x00\x01\x02binary-payload").unwrap();
+        let bin_ws = tmp_bin.parent().unwrap().to_string_lossy().to_string();
+        let bin_q = format!(
+            "path={}&workspace={}",
+            urlencoding::encode(&tmp_bin.to_string_lossy()),
+            urlencoding::encode(&bin_ws),
+        );
+        let bin_preview = route_api("GET", "/api/files/preview", &bin_q, json!({}))
+            .await
+            .expect("binary file preview");
+        let _ = std::fs::remove_file(&tmp_bin);
+        assert_eq!(bin_preview["ok"], true);
+        assert_eq!(bin_preview["kind"], "binary");
+
+        let ask_task = tokio::spawn(async {
+            crate::interactive::ask_media_model_choice(
+                "t-media-picker-test",
+                "image",
+                vec![
+                    crate::interactive::QuestionOption {
+                        label: "Flux Pro".to_string(),
+                        value: "flux-pro".to_string(),
+                        description: "flux-pro".to_string(),
+                        badge: "1 cr".to_string(),
+                        recommended: true,
+                    },
+                    crate::interactive::QuestionOption {
+                        label: "Imagen 4".to_string(),
+                        value: "imagen-4".to_string(),
+                        description: "imagen-4".to_string(),
+                        badge: "2 cr".to_string(),
+                        recommended: false,
+                    },
+                ],
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let pending = crate::interactive::list_pending_questions(Some("t-media-picker-test"));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].kind, "media_model_picker");
+        assert_eq!(pending[0].media_kind, "image");
+        let qid = pending[0].question_id.clone();
+
+        let resp = route_api(
+            "POST",
+            "/api/questions/respond",
+            "",
+            json!({
+                "question_id": qid,
+                "selected": ["imagen-4"],
+                "remember_default": true
+            }),
+        )
+        .await
+        .expect("POST /api/questions/respond");
+        assert_eq!(resp["ok"], true);
+        let ans = ask_task.await.unwrap();
+        assert!(!ans.dismissed);
+        assert_eq!(ans.selected, vec!["imagen-4".to_string()]);
+        assert!(ans.remember_default);
     }
 }

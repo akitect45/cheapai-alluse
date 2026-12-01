@@ -2414,8 +2414,9 @@ pub fn build_system_prompt(cfg: &AppConfig, mode: &str, thread_id: &str) -> Stri
    - When context grows large or the user asks to compact context, call `artex_compact_context` (and `artex_expand_digest` to inspect archived messages/nodes).
 
 6. **Full Authority Over ALL AllUse Features, Settings, UI Layout, Multi-Split Workbench, Image & Video Studio, GitHub Hub, Vault, AllScript, ARTEX & Extensions**:
-   - **Image Studio & Video Studio Live Control (`media_studio_control`)**: Whenever the user asks in Chat to open Image Studio (`#panel-image-studio`) or Video Studio (`#panel-video-studio`), fill prompts/options in the studio, or generate an image or video (e.g., "이미지 스튜디오에서 사이버펑크 고양이 이미지 만들어줘", "비디오 스튜디오 열고 네온 골목길 드론 영상 생성해줘", "이미지 생성해줘", "영상 만들어줘"), ALWAYS call `media_studio_control`.
-     - `media_studio_control` automatically hides the right-hand Embedded Browser View (`split_browser_open: false`), opens a 2-column split (`2v`) with Chat on the left and **Image Studio or Video Studio on the right (in the exact pane where the Browser View was)**, populates the Studio's prompt input field (`#img-prompt-input` or `#vid-prompt-input`) and model/aspect/resolution/camera controls live on screen, and executes the image/video generation job!
+   - **Image & Video Auto-Generation (`media_studio_control`)**: Whenever the user asks in Chat to create, draw, or generate an image or video (e.g., "이미지 만들어줘", "고양이 그림 그려줘", "영상 생성해줘", "드론 샷 비디오 만들어줘"), ALWAYS call `media_studio_control` directly (`action: "generate_image"` or `"generate_video"`) with a vivid `prompt`.
+     - Unless the user explicitly named a specific image/video model, OMIT the `model` field so AllUse automatically prompts the user with an interactive model-selection card (with a "기본값으로 설정" checkbox) whenever 2 or more image/video models are available, or auto-generates directly if 1 model exists or a default is pinned.
+     - After generation completes, ALWAYS include the generated file path(s) in your reply using clickable markdown file links (e.g., `[cat_sunset.png](file:///C:/Users/.../cat_sunset.png)`) — and do the same for any code/image/video files you mention (e.g., `[oauth.rs](file:///...)`) so the user can click them directly to preview in the right canvas.
    - **App Settings & Live UI Control (`alluse_config_and_ui`)**: Whenever the user asks to view or change ANY setting (API URL, API key, provider name, active model like `gpt-6-astra`/`gpt-6.1-sol`/`claude-opus-5-5`/`gemini-4-argon`/`grok-4.7`, reasoning effort `low`/`medium`/`high`/`xhigh`/`ultra`, theme/skin `obsidian` dark vs `light` white monochrome, UI display language `language`: `"ko"` Korean vs `"en"` English, left/right split browser open/close or width ratio `0.20..0.78`, browser zoom, default display, default workspace, `max_steps`, or persistent `MEMORY.md`) OR asks to switch UI panels (`chat`, `image-studio`, `video-studio`, `github`, `artex` (when enabled), `browser-dom`, `vault`, `routines`, `allscript`, `settings`), configure multi-pane workbench splits (`workbench_split_mode`: `"1"`, `"v2"`, `"h2"`, `"q4"`, `workbench_slots`), manage top workspace layout tabs, filter sectors, toggle sidebar, or minimize/maximize the window, call `alluse_config_and_ui`. Changes are applied and synced live to the frontend UI immediately!
    - **GitHub Hub & Repository Control (`github_manage`)**: Inspect/connect `gh` CLI GitHub accounts (`status`, `connect`, `disconnect`), list remote & local repositories (`list_repos`), load full repository overview (`repo_overview` with topological commit graph, branches, PRs, CI workflow runs, issues, local git status, and PR Auto-Fix watcher status), inspect commit diffs (`inspect_commit`), create/comment/merge PRs (`create_pr`, `comment_pr`, `merge_pr`), rerun or view CI workflow logs (`rerun_ci`, `view_ci_log`), create issues (`create_issue`), enable PR Auto-Fix (`enable_pr_autofix`), or sync/clone repos (`git_sync`, `clone_repo`).
    - **Personal Authority Vault (`vault_manage`, `vault_list`, `vault_autofill`)**: Create, update, list, delete, generate live 6-digit TOTP codes, or zero-leak autofill identities, payment cards, service logins/TOTP, and secrets using `vault_manage`.
@@ -11305,12 +11306,213 @@ async fn execute_tool_call_inner(
                 ));
             }
 
-            // 4. Execute generation on backend while the Studio UI shows live progress & receives media_asset_saved SSE
-            let cfg_snap = AppConfig::load();
+            // 4. Resolve media model (auto-prompt user when 2+ models exist and no pinned default)
+            let mut cfg_snap = AppConfig::load();
+            let mut resolved_model = model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+
+            if resolved_model.is_none() {
+                let catalog = crate::media::fetch_media_models_catalog(&cfg_snap).await;
+                let catalog_key = if is_video { "videoModels" } else { "imageModels" };
+                let avail: Vec<Value> = catalog
+                    .get(catalog_key)
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+
+                let pinned = if is_video {
+                    cfg_snap.default_video_model_pinned
+                } else {
+                    cfg_snap.default_image_model_pinned
+                };
+                let saved_default = if is_video {
+                    cfg_snap.default_video_model.trim().to_string()
+                } else {
+                    cfg_snap.default_image_model.trim().to_string()
+                };
+                let pinned_valid = pinned
+                    && !saved_default.is_empty()
+                    && (avail.is_empty()
+                        || avail.iter().any(|m| {
+                            m.get("id")
+                                .and_then(Value::as_str)
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&saved_default))
+                        }));
+
+                if pinned_valid {
+                    resolved_model = Some(saved_default);
+                } else if avail.len() >= 2 {
+                    let options: Vec<crate::interactive::QuestionOption> = avail
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, m)| {
+                            let id = m.get("id").and_then(Value::as_str)?.trim();
+                            if id.is_empty() {
+                                return None;
+                            }
+                            let label = m
+                                .get("label")
+                                .or_else(|| m.get("name"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(id)
+                                .to_string();
+                            let owned = m
+                                .get("ownedBy")
+                                .or_else(|| m.get("owned_by"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .trim();
+                            let credits = m
+                                .get("vCreditsPerVideo")
+                                .or_else(|| m.get("vCreditsPerImage"))
+                                .and_then(Value::as_f64);
+                            let badge = if let Some(c) = credits {
+                                format!("{c} cr")
+                            } else if !owned.is_empty() {
+                                owned.to_string()
+                            } else {
+                                String::new()
+                            };
+                            Some(crate::interactive::QuestionOption {
+                                label,
+                                value: id.to_string(),
+                                description: id.to_string(),
+                                badge,
+                                recommended: idx == 0
+                                    || (!saved_default.is_empty()
+                                        && id.eq_ignore_ascii_case(&saved_default)),
+                            })
+                        })
+                        .collect();
+
+                    if options.len() >= 2 {
+                        let ans = crate::interactive::ask_media_model_choice(
+                            thread_id,
+                            if is_video { "video" } else { "image" },
+                            options,
+                        )
+                        .await;
+                        if ans.dismissed {
+                            return Ok((
+                                json!({
+                                    "ok": false,
+                                    "cancelled": true,
+                                    "message": "사용자가 모델 선택을 취소했습니다."
+                                }),
+                                None,
+                            ));
+                        }
+                        let picked = ans
+                            .selected
+                            .first()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                let c = ans.custom_text.trim();
+                                if c.is_empty() { None } else { Some(c.to_string()) }
+                            });
+                        if let Some(chosen) = picked {
+                            if ans.remember_default {
+                                let patch = if is_video {
+                                    json!({
+                                        "default_video_model": chosen,
+                                        "default_video_model_pinned": true,
+                                    })
+                                } else {
+                                    json!({
+                                        "default_image_model": chosen,
+                                        "default_image_model_pinned": true,
+                                    })
+                                };
+                                if let Ok(updated_cfg) = crate::server::update_config(patch) {
+                                    cfg_snap = updated_cfg;
+                                }
+                            }
+                            resolved_model = Some(chosen);
+                        }
+                    }
+                } else if avail.len() == 1 {
+                    if let Some(only_id) = avail[0].get("id").and_then(Value::as_str) {
+                        resolved_model = Some(only_id.to_string());
+                    }
+                } else if !saved_default.is_empty() {
+                    resolved_model = Some(saved_default);
+                }
+            }
+
+            let extract_media_links = |res: &Value, media_kind: &str, used_model: &str| -> (Vec<String>, Vec<String>) {
+                let mut paths: Vec<String> = Vec::new();
+                let mut links: Vec<String> = Vec::new();
+                let collect_one = |obj: &Value, paths: &mut Vec<String>, links: &mut Vec<String>| {
+                    let fp = obj
+                        .get("file_path")
+                        .or_else(|| obj.get("filePath"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    if let Some(p) = fp {
+                        let norm = p.replace('\\', "/");
+                        if !paths.iter().any(|x| x == p) {
+                            paths.push(p.to_string());
+                            let base_name = std::path::Path::new(p)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(p);
+                            let encoded_norm = norm
+                                .replace('%', "%25")
+                                .replace(' ', "%20")
+                                .replace('#', "%23")
+                                .replace('?', "%3F");
+                            let uri = if encoded_norm.starts_with('/') {
+                                format!("file://{encoded_norm}")
+                            } else {
+                                format!("file:///{encoded_norm}")
+                            };
+                            links.push(format!("[{base_name}]({uri})"));
+                            let asset_id = obj
+                                .get("id")
+                                .or_else(|| obj.get("asset_id"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            emit_event(
+                                "media_generated",
+                                json!({
+                                    "thread_id": thread_id,
+                                    "kind": media_kind,
+                                    "model": used_model,
+                                    "file_path": p,
+                                    "filename": base_name,
+                                    "asset_id": asset_id,
+                                    "preview_url": format!("/api/files/raw?path={}", urlencoding::encode(p)),
+                                }),
+                            );
+                        }
+                    }
+                };
+                if let Some(arr) = res.get("assets").and_then(Value::as_array) {
+                    for a in arr {
+                        collect_one(a, &mut paths, &mut links);
+                    }
+                }
+                if let Some(a) = res.get("asset") {
+                    collect_one(a, &mut paths, &mut links);
+                }
+                collect_one(res, &mut paths, &mut links);
+                (paths, links)
+            };
+
+            let final_model_str = resolved_model.clone().unwrap_or_default();
+
+            // 5. Execute generation on backend while the UI receives live progress & media_generated SSE
             if is_video {
                 let gen_args = json!({
                     "prompt": prompt,
-                    "model": model,
+                    "model": resolved_model,
                     "resolution": resolution.unwrap_or_else(|| "1080p".to_string()),
                     "duration_sec": duration_sec.unwrap_or(5),
                     "aspect_ratio": aspect_ratio.unwrap_or_else(|| "16:9".to_string()),
@@ -11321,17 +11523,23 @@ async fn execute_tool_call_inner(
                     "reference_video_asset_id": reference_video_asset_id,
                 });
                 match crate::media::generate_video_job(&cfg_snap, &gen_args).await {
-                    Ok(res) => Ok((
-                        json!({
-                            "ok": true,
-                            "studio_opened": true,
-                            "browser_view_hidden": true,
-                            "studio_panel": "video-studio",
-                            "inputs_filled": true,
-                            "generation": res,
-                        }),
-                        None,
-                    )),
+                    Ok(res) => {
+                        let (file_paths, markdown_links) = extract_media_links(&res, "video", &final_model_str);
+                        Ok((
+                            json!({
+                                "ok": true,
+                                "studio_opened": true,
+                                "browser_view_hidden": true,
+                                "studio_panel": "video-studio",
+                                "inputs_filled": true,
+                                "model": final_model_str,
+                                "file_paths": file_paths,
+                                "markdown_links": markdown_links,
+                                "generation": res,
+                            }),
+                            None,
+                        ))
+                    }
                     Err(err) => Ok((
                         json!({
                             "ok": false,
@@ -11350,7 +11558,7 @@ async fn execute_tool_call_inner(
                 let gen_args = json!({
                     "prompt": prompt,
                     "negative_prompt": negative_prompt,
-                    "model": model,
+                    "model": resolved_model,
                     "aspect_ratio": aspect_ratio.unwrap_or_else(|| "1:1".to_string()),
                     "custom_width": custom_width,
                     "custom_height": custom_height,
@@ -11361,17 +11569,23 @@ async fn execute_tool_call_inner(
                     "count": count.unwrap_or(1),
                 });
                 match crate::media::generate_image_job(&cfg_snap, &gen_args).await {
-                    Ok(res) => Ok((
-                        json!({
-                            "ok": true,
-                            "studio_opened": true,
-                            "browser_view_hidden": true,
-                            "studio_panel": "image-studio",
-                            "inputs_filled": true,
-                            "generation": res,
-                        }),
-                        None,
-                    )),
+                    Ok(res) => {
+                        let (file_paths, markdown_links) = extract_media_links(&res, "image", &final_model_str);
+                        Ok((
+                            json!({
+                                "ok": true,
+                                "studio_opened": true,
+                                "browser_view_hidden": true,
+                                "studio_panel": "image-studio",
+                                "inputs_filled": true,
+                                "model": final_model_str,
+                                "file_paths": file_paths,
+                                "markdown_links": markdown_links,
+                                "generation": res,
+                            }),
+                            None,
+                        ))
+                    }
                     Err(err) => Ok((
                         json!({
                             "ok": false,
@@ -13275,7 +13489,28 @@ pub async fn run_agent_turn_with_attachments(
             {
                 Ok(r) => {
                     crate::artex::record_llm_pass(&cfg.model);
-                    if r.usage.input_tokens > 0 || r.usage.output_tokens > 0 {
+                    if r.usage.input_tokens > 0 || r.usage.output_tokens > 0 || r.usage.context_tokens > 0 {
+                        let ctx_tokens = if r.usage.context_tokens > 0 {
+                            r.usage.context_tokens
+                        } else {
+                            r.usage.input_tokens.max(r.usage.cache_read_tokens)
+                        };
+                        let max_ctx_tokens = cfg
+                            .models
+                            .iter()
+                            .find(|m| {
+                                m.id.eq_ignore_ascii_case(&r.model)
+                                    || m.id.eq_ignore_ascii_case(&cfg.model)
+                            })
+                            .map(|m| m.context_limit)
+                            .filter(|&n| n > 0)
+                            .unwrap_or(128_000);
+                        let cache_hit_ratio = if ctx_tokens > 0 {
+                            (r.usage.cache_read_tokens as f64 / ctx_tokens as f64).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let ctx_stats = crate::artex::get_thread_context_stats(&thread_id);
                         emit_event(
                             "turn_usage",
                             json!({
@@ -13286,6 +13521,10 @@ pub async fn run_agent_turn_with_attachments(
                                 "output_tokens": r.usage.output_tokens,
                                 "cache_read_tokens": r.usage.cache_read_tokens,
                                 "cache_creation_tokens": r.usage.cache_creation_tokens,
+                                "context_tokens": ctx_tokens,
+                                "max_context_tokens": max_ctx_tokens,
+                                "cache_hit_ratio": cache_hit_ratio,
+                                "context_stats": ctx_stats,
                             }),
                         );
                     }
@@ -14066,12 +14305,14 @@ pub async fn run_agent_turn_with_attachments(
         );
     }
 
+    let final_ctx_stats = crate::artex::get_thread_context_stats(&thread_id);
     emit_event(
         "turn_done",
         json!({
             "thread_id": thread_id,
             "final_text": final_text,
             "interrupted": was_interrupted,
+            "context_stats": final_ctx_stats,
         }),
     );
 

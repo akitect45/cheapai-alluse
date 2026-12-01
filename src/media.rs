@@ -821,11 +821,7 @@ pub fn classify_and_parse_models_payload(
                 if !res_tag.is_empty() {
                     label_parts.push(res_tag);
                 }
-                let display_label = if per_img_usd > 0.0 {
-                    format!("{} (${:.2}/img)", label_parts.join(" · "), per_img_usd)
-                } else {
-                    label_parts.join(" · ")
-                };
+                let display_label = label_parts.join(" · ");
                 img_models.push(json!({
                     "id": id,
                     "name": name,
@@ -896,6 +892,10 @@ pub fn classify_and_parse_models_payload(
             }
             let context_limit = item
                 .get("context_window")
+                .or_else(|| item.get("context_length"))
+                .or_else(|| item.get("max_context_tokens"))
+                .or_else(|| item.get("context_limit"))
+                .or_else(|| item.get("input_token_limit"))
                 .or_else(|| item.get("max_tokens"))
                 .or_else(|| item.get("limit").and_then(|l| l.get("context")))
                 .and_then(Value::as_u64)
@@ -903,25 +903,34 @@ pub fn classify_and_parse_models_payload(
                 .unwrap_or(1_000_000);
             let output_limit = item
                 .get("max_output_tokens")
+                .or_else(|| item.get("output_token_limit"))
+                .or_else(|| item.get("max_completion_tokens"))
                 .or_else(|| item.get("limit").and_then(|l| l.get("output")))
                 .and_then(Value::as_u64)
                 .filter(|&n| n > 0)
                 .unwrap_or(128_000);
-            let mut variants: Vec<String> = item
+            let explicit_reasoning = item.get("reasoning").and_then(Value::as_bool);
+            let explicit_efforts = item
                 .get("reasoning_efforts")
                 .or_else(|| item.get("supported_reasoning_efforts"))
                 .or_else(|| item.get("variants"))
-                .and_then(Value::as_array)
-                .map(|va| {
-                    va.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if variants.is_empty() {
+                .or_else(|| item.get("reasoning").and_then(|r| r.get("efforts")))
+                .or_else(|| item.get("reasoning").and_then(|r| r.get("supported_efforts")))
+                .and_then(Value::as_array);
+            let mut variants: Vec<String> = Vec::new();
+            if let Some(va) = explicit_efforts {
+                for raw_v in va.iter().filter_map(Value::as_str) {
+                    let norm = raw_v.trim().to_ascii_lowercase();
+                    if !norm.is_empty() && !variants.iter().any(|existing| existing == &norm) {
+                        variants.push(norm);
+                    }
+                }
+            }
+            let reasoning = match explicit_reasoning {
+                Some(r) => r,
+                None => !variants.is_empty() || explicit_efforts.is_none(),
+            };
+            if variants.is_empty() && reasoning && explicit_efforts.is_none() {
                 variants = vec![
                     "low".to_string(),
                     "medium".to_string(),
@@ -929,48 +938,32 @@ pub fn classify_and_parse_models_payload(
                     "xhigh".to_string(),
                 ];
             }
+            let default_effort = item
+                .get("default_effort")
+                .or_else(|| item.get("enforced_effort"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let effort_locked = item
+                .get("effort_locked")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let owned_by = item
                 .get("owned_by")
+                .or_else(|| item.get("vendor"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            let pro_only = item
-                .get("pro_only")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let price_in = item
-                .get("pricing")
-                .and_then(|p| p.get("input"))
-                .and_then(Value::as_f64);
-            let price_out = item
-                .get("pricing")
-                .and_then(|p| p.get("output"))
-                .and_then(Value::as_f64);
-            let display_name = if name == id && (!owned_by.is_empty() || price_in.is_some()) {
-                let mut suffix_parts: Vec<String> = Vec::new();
-                if !owned_by.is_empty() {
-                    suffix_parts.push(owned_by.to_ascii_uppercase());
-                }
-                if pro_only {
-                    suffix_parts.push("PRO".to_string());
-                }
-                if let (Some(pi), Some(po)) = (price_in, price_out) {
-                    suffix_parts.push(format!("${pi}/${po}"));
-                }
-                if suffix_parts.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{id} ({})", suffix_parts.join(" · "))
-                }
-            } else {
-                name.to_string()
-            };
             chat_models.push(ModelInfo {
                 id: id.to_string(),
-                name: display_name,
+                name: name.to_string(),
                 provider: item_prov.to_string(),
-                reasoning: true,
+                owned_by: owned_by.to_string(),
+                reasoning,
                 variants,
+                default_effort,
+                effort_locked,
                 context_limit,
                 output_limit,
             });

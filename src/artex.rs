@@ -5484,7 +5484,11 @@ fn compute_thread_context_stats_with_conn(
     let digest_count = digest_total.clamp(0, digest_cap) as usize;
 
     let total_chars = msg_chars.saturating_add(node_chars);
-    let est_tokens = (total_chars / 3).max(1);
+    let est_tokens = if total_chars == 0 {
+        0
+    } else {
+        (total_chars / 3).max(1)
+    };
     let threshold_tokens = AUTO_COMPACT_CHAR_THRESHOLD / 3;
     let usage_pct = ((est_tokens as f64 / threshold_tokens as f64) * 100.0)
         .round()
@@ -5529,7 +5533,7 @@ pub fn get_thread_context_stats(thread_id: &str) -> Value {
             "thread_id": tid,
             "message_count": 0,
             "total_chars": 0,
-            "estimated_tokens": 1,
+            "estimated_tokens": 0,
             "threshold_tokens": threshold_tokens,
             "usage_percent": 0.0,
             "needs_compaction": false,
