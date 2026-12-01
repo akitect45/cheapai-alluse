@@ -1207,6 +1207,11 @@ async fn handle_connection(mut stream: TcpStream) -> Result<()> {
     }
 
     if method == "GET" && (path == "/" || path == "/index.html") {
+        let html = crate::frontend_assets::load_index_html();
+        return write_html_response(&mut stream, 200, &html).await;
+    }
+
+    if method == "GET" && (path == "/legacy" || path == "/ui.html") {
         let live_candidates = [
             crate::config::project_root_dir().join("src").join("ui.html"),
             std::path::PathBuf::from("src/ui.html"),
@@ -1219,6 +1224,22 @@ async fn handle_connection(mut stream: TcpStream) -> Result<()> {
             }
         }
         return write_html_response(&mut stream, 200, UI_HTML).await;
+    }
+
+    if method == "GET" && path.starts_with("/ui/") {
+        let rel = path.strip_prefix("/ui/").unwrap_or("");
+        if let Some((mime, content)) = crate::frontend_assets::load_ui_asset(rel) {
+            let bytes = content.as_bytes();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+                bytes.len()
+            );
+            write_http_bytes(&mut stream, hdr.as_bytes()).await?;
+            write_http_bytes(&mut stream, bytes).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+        return write_json_response(&mut stream, 404, &json!({"ok": false, "error": "Asset not found"})).await;
     }
 
     if method == "GET"
@@ -8176,5 +8197,51 @@ mod http_security_tests {
         assert!(!ans.dismissed);
         assert_eq!(ans.selected, vec!["imagen-4".to_string()]);
         assert!(ans.remember_default);
+    }
+
+    #[tokio::test]
+    async fn modular_frontend_serves_index_ui_assets_legacy_and_blocks_traversal() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("local_addr").port();
+        let server_task = tokio::spawn(async move {
+            serve_http(listener).await;
+        });
+
+        let raw = |req: &str| {
+            let req_str = req.replace("{port}", &port.to_string());
+            async move {
+                let mut stream = TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("connect");
+                stream.write_all(req_str.as_bytes()).await.expect("write");
+                let mut buf = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut buf)
+                    .await
+                    .expect("read");
+                String::from_utf8_lossy(&buf).into_owned()
+            }
+        };
+
+        let index = raw("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").await;
+        assert!(index.starts_with("HTTP/1.1 200"));
+        assert!(index.contains("/ui/js/app.js"));
+        assert!(index.contains("AllUse"));
+
+        let css = raw("GET /ui/styles/tokens.css HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").await;
+        assert!(css.starts_with("HTTP/1.1 200"));
+        assert!(css.contains("Content-Type: text/css; charset=utf-8"));
+        assert!(css.contains("--bg-canvas"));
+
+        let js = raw("GET /ui/js/app.js HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").await;
+        assert!(js.starts_with("HTTP/1.1 200"));
+        assert!(js.contains("Content-Type: text/javascript; charset=utf-8"));
+
+        let legacy = raw("GET /legacy HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").await;
+        assert!(legacy.starts_with("HTTP/1.1 200"));
+
+        let blocked = raw("GET /ui/../Cargo.toml HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n").await;
+        assert!(blocked.starts_with("HTTP/1.1 404"));
+
+        server_task.abort();
     }
 }

@@ -1,0 +1,305 @@
+// AllUse v1.0.6 — Loopback REST Client, Resilient SSE Stream & Native WebView2 IPC Bridge
+
+export function isNativeWebView() {
+  return typeof window.ipc?.postMessage === "function";
+}
+
+export function postNativeIpc(payload) {
+  try {
+    if (typeof window.ipc?.postMessage === "function") {
+      window.ipc.postMessage(JSON.stringify(payload));
+      return true;
+    }
+  } catch (err) {
+    console.warn("[AllUse IPC] postMessage failed", err);
+  }
+  return false;
+}
+
+let lastViewportSig = "";
+
+export function notifyBrowserViewport(rect, force = false) {
+  if (!isNativeWebView()) return;
+  const active = Boolean(rect && rect.active && rect.width >= 8 && rect.height >= 8);
+  const payload = active
+    ? {
+        kind: "browser_viewport_rect",
+        active: true,
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      }
+    : { kind: "browser_viewport_rect", active: false, x: 0, y: 0, width: 0, height: 0 };
+  const sig = `${payload.active ? 1 : 0}:${payload.x},${payload.y},${payload.width},${payload.height}`;
+  if (!force && sig === lastViewportSig) return;
+  lastViewportSig = sig;
+  postNativeIpc(payload);
+}
+
+export function notifyOverlayCutout(el, { fullscreen = false } = {}) {
+  if (!isNativeWebView()) return;
+  if (!el) {
+    postNativeIpc({ kind: "ui_overlay_rect", active: false, x: 0, y: 0, width: 0, height: 0 });
+    window.dispatchEvent(new CustomEvent("alluse:overlay-change", { detail: { active: false } }));
+    return;
+  }
+  if (fullscreen) {
+    postNativeIpc({
+      kind: "ui_overlay_rect",
+      active: true,
+      x: 0,
+      y: 0,
+      width: Math.max(window.innerWidth || 0, 1),
+      height: Math.max(window.innerHeight || 0, 1),
+      radius: 0,
+    });
+    window.dispatchEvent(new CustomEvent("alluse:overlay-change", { detail: { active: true, fullscreen: true } }));
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  postNativeIpc({
+    kind: "ui_overlay_rect",
+    active: r.width > 0 && r.height > 0,
+    x: r.left,
+    y: r.top,
+    width: r.width,
+    height: r.height,
+    radius: 14,
+  });
+  window.dispatchEvent(new CustomEvent("alluse:overlay-change", { detail: { active: r.width > 0 && r.height > 0 } }));
+}
+
+async function request(url, options = {}) {
+  const init = {
+    method: options.method || "GET",
+    headers: { Accept: "application/json", ...(options.headers || {}) },
+  };
+  if (options.body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(options.body);
+  }
+  const resp = await fetch(url, init);
+  let data = {};
+  try {
+    data = await resp.json();
+  } catch {
+    data = { ok: resp.ok };
+  }
+  if (!resp.ok) {
+    const msg = data?.error || `HTTP ${resp.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+export const api = {
+  getStatus: () => request("/api/status"),
+  getConfig: () => request("/api/config"),
+  saveConfig: (patch) => request("/api/config", { method: "POST", body: patch }),
+  refreshModels: () => request("/api/media/models"),
+  testApi: (body) => request("/api/config/test-api", { method: "POST", body }),
+  checkUpdate: () => request("/api/app/check-update"),
+  applyUpdate: (body = {}) => request("/api/app/apply-update", { method: "POST", body }),
+  getUsageDashboard: (model = "") =>
+    request(`/api/app/usage-dashboard${model ? `?model=${encodeURIComponent(model)}` : ""}`),
+
+  // CheapAI Device OAuth & API Key Auth
+  getAuthStatus: () => request("/api/auth/status"),
+  startDeviceAuth: (webOrigin = "", openBrowser = true) =>
+    request("/api/auth/device/start", {
+      method: "POST",
+      body: { web_origin: webOrigin || undefined, open_browser: openBrowser },
+    }),
+  pollDeviceAuth: (requestId) =>
+    request("/api/auth/device/poll", { method: "POST", body: { requestId, request_id: requestId } }),
+  cancelDeviceAuth: (requestId = "") =>
+    request("/api/auth/device/cancel", { method: "POST", body: { requestId, request_id: requestId } }),
+  connectApiKey: (body) => request("/api/auth/api-key", { method: "POST", body }),
+  logoutAuth: () => request("/api/auth/logout", { method: "POST", body: {} }),
+  openExternalUrl: (url) => request("/api/auth/open-url", { method: "POST", body: { url } }),
+
+  // OpenAI Codex & Claude OAuth
+  getOAuthStatus: () => request("/api/oauth/status"),
+  startOAuth: (provider, openBrowser = true) =>
+    request(`/api/oauth/${encodeURIComponent(provider)}/start`, {
+      method: "POST",
+      body: { open_browser: openBrowser },
+    }),
+  exchangeOAuth: (provider, codeOrUrl) =>
+    request(`/api/oauth/${encodeURIComponent(provider)}/exchange`, {
+      method: "POST",
+      body: { input: codeOrUrl, code: codeOrUrl },
+    }),
+  refreshOAuth: (provider) =>
+    request(`/api/oauth/${encodeURIComponent(provider)}/refresh`, { method: "POST", body: {} }),
+  disconnectOAuth: (provider) =>
+    request(`/api/oauth/${encodeURIComponent(provider)}/disconnect`, { method: "POST", body: {} }),
+
+  // GitHub CLI OAuth
+  getGithubStatus: () => request("/api/github/status"),
+  connectGithub: () => request("/api/github/connect", { method: "POST", body: {} }),
+  disconnectGithub: () => request("/api/github/disconnect", { method: "POST", body: {} }),
+
+  // Rules, Skills & Subagent Model Defaults
+  getRulesStatus: (workspace = "") =>
+    request(`/api/rules/status${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
+  setRuleSelection: (path, enabled) =>
+    request("/api/rules/selection", { method: "POST", body: { path, enabled: Boolean(enabled) } }),
+  getSkillsStatus: (workspace = "") =>
+    request(`/api/skills/status${workspace ? `?workspace=${encodeURIComponent(workspace)}` : ""}`),
+  getSubagentModels: () => request("/api/subagents/models"),
+
+  windowControl: (action) => {
+    if (!postNativeIpc({ kind: "window_control", action })) {
+      return request("/api/window/control", { method: "POST", body: { action } }).catch(() => ({}));
+    }
+    return Promise.resolve({ ok: true });
+  },
+
+  listThreads: (includeId = "") =>
+    request(`/api/threads${includeId ? `?include_id=${encodeURIComponent(includeId)}` : ""}`),
+  createThread: (body = {}) => request("/api/threads", { method: "POST", body }),
+  renameThread: (id, title) =>
+    request("/api/threads/rename", { method: "POST", body: { id, thread_id: id, title } }),
+  deleteThread: (id) =>
+    request("/api/threads/delete", { method: "POST", body: { id, thread_id: id } }),
+  duplicateThread: (id) =>
+    request("/api/threads/duplicate", { method: "POST", body: { id, thread_id: id } }),
+  clearThread: (id) =>
+    request("/api/threads/clear", { method: "POST", body: { id, thread_id: id } }),
+
+  listMessages: (threadId, limit = 80) =>
+    request(`/api/messages?thread_id=${encodeURIComponent(threadId)}&limit=${limit}`),
+  rewindMessage: (threadId, messageId) =>
+    request("/api/messages/rewind", {
+      method: "POST",
+      body: { thread_id: threadId, message_id: messageId },
+    }),
+  bookmarkMessage: (messageId) =>
+    request("/api/messages/bookmark", {
+      method: "POST",
+      body: { id: messageId, message_id: messageId },
+    }),
+  searchMessages: (q) => request(`/api/search?q=${encodeURIComponent(q)}`),
+
+  sendChat: (body) => request("/api/chat", { method: "POST", body }),
+  steerChat: (threadId, message) =>
+    request("/api/chat/steer", { method: "POST", body: { thread_id: threadId, message } }),
+  stopChat: (threadId) =>
+    request("/api/stop", { method: "POST", body: { thread_id: threadId } }),
+
+  stageAttachment: (body) =>
+    request("/api/chat/attachments/stage", { method: "POST", body }),
+  removeAttachment: (id) =>
+    request("/api/chat/attachments/remove", { method: "POST", body: { id } }),
+
+  getPlan: (threadId) =>
+    request(`/api/plan?thread_id=${encodeURIComponent(threadId)}`),
+  getApprovals: (threadId) =>
+    request(`/api/approvals?thread_id=${encodeURIComponent(threadId)}`),
+  respondApproval: (id, decision) =>
+    request("/api/approvals/respond", { method: "POST", body: { id, decision } }),
+  getQuestions: (threadId) =>
+    request(`/api/questions?thread_id=${encodeURIComponent(threadId)}`),
+  respondQuestion: (id, answers, customText = "", cancelled = false, rememberDefault = false) =>
+    request("/api/questions/respond", {
+      method: "POST",
+      body: {
+        id,
+        question_id: id,
+        selected: answers,
+        answers,
+        custom_text: customText,
+        dismissed: cancelled,
+        cancelled,
+        remember_default: Boolean(rememberDefault),
+      },
+    }),
+  getFilePreview: (filePath, workspace = "") => {
+    const qs = new URLSearchParams({ path: filePath });
+    if (workspace) qs.set("workspace", workspace);
+    return request(`/api/files/preview?${qs.toString()}`);
+  },
+  getArtifacts: (threadId) =>
+    request(`/api/artifacts?thread_id=${encodeURIComponent(threadId)}`),
+  getFollowups: (body) =>
+    request("/api/chat/followups", { method: "POST", body }),
+
+  getBrowserState: (threadId) =>
+    request(`/api/browser/state?thread_id=${encodeURIComponent(threadId)}`),
+  browserAction: (body) =>
+    request("/api/browser/action", { method: "POST", body }),
+
+  getMemory: () => request("/api/memory"),
+  saveMemory: (content) => request("/api/memory", { method: "POST", body: { content } }),
+  getVault: () => request("/api/vault"),
+  getTotp: (query) => request("/api/vault/totp", { method: "POST", body: { query } }),
+
+  getCrewStatus: (threadId) =>
+    request(`/api/crew/status?thread_id=${encodeURIComponent(threadId)}`),
+  getCrewBoard: (threadId) =>
+    request(`/api/crew/board?thread_id=${encodeURIComponent(threadId)}`),
+  postCrewMessage: (threadId, text) =>
+    request("/api/crew/post", { method: "POST", body: { thread_id: threadId, text } }),
+};
+
+export function connectSse({ onEvent, onStatus }) {
+  let es = null;
+  let retryDelay = 700;
+  let closed = false;
+  let retryTimer = null;
+
+  function open() {
+    if (closed) return;
+    try {
+      es = new EventSource("/api/events");
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+
+    es.onopen = () => {
+      retryDelay = 700;
+      onStatus?.(true);
+    };
+
+    es.onmessage = (msg) => {
+      if (!msg?.data) return;
+      try {
+        const parsed = JSON.parse(msg.data);
+        onEvent?.(parsed);
+      } catch {
+        // Ignore malformed ping/comment payload
+      }
+    };
+
+    es.onerror = () => {
+      onStatus?.(false);
+      try {
+        es?.close();
+      } catch {}
+      es = null;
+      scheduleReconnect();
+    };
+  }
+
+  function scheduleReconnect() {
+    if (closed || retryTimer) return;
+    retryTimer = window.setTimeout(() => {
+      retryTimer = null;
+      retryDelay = Math.min(retryDelay * 1.6, 6000);
+      open();
+    }, retryDelay);
+  }
+
+  open();
+
+  return () => {
+    closed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    try {
+      es?.close();
+    } catch {}
+  };
+}

@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="ko" data-skin="obsidian">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AllUse — Desktop Agent Workbench v1.0.6</title>
+  <link rel="icon" type="image/png" href="/assets/cheapai_logo_icon.png">
+  <meta name="color-scheme" content="dark">
+  <script>
+    try {
+      const saved = localStorage.getItem("color-scheme") || "dark";
+      document.querySelector('meta[name="color-scheme"]').content = saved;
+      document.documentElement.dataset.skin = saved === "light" ? "light" : "obsidian";
+    } catch {}
+  </script>
+  <link rel="stylesheet" href="/ui/styles/tokens.css">
+  <link rel="stylesheet" href="/ui/styles/layout.css">
+  <link rel="stylesheet" href="/ui/styles/chat.css">
+  <link rel="stylesheet" href="/ui/styles/components.css">
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Frameless 42px Top Chrome -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="sidebarToggleBtn" type="button" class="icon-btn" title="사이드바 토글 (Ctrl+B)" aria-label="사이드바 토글">
+          <svg class="icon" viewBox="0 0 18 18"><rect x="2.2" y="3" width="13.6" height="12" rx="2"/><path d="M6.8 3v12"/></svg>
+        </button>
+
+        <div class="brand-mark">
+          <span class="brand-dot" aria-hidden="true">
+            <img src="/assets/cheapai_logo_icon.png" alt="" width="16" height="16" style="border-radius:4px;display:block">
+          </span>
+          <span>AllUse</span>
+        </div>
+
+        <span class="topbar-sep" aria-hidden="true"></span>
+
+        <button id="activeThreadTitle" type="button" class="thread-title-btn" title="클릭하여 대화 이름 변경">새 대화</button>
+        <span id="workspaceChip" class="workspace-chip" hidden></span>
+      </div>
+
+      <div id="topbarDrag" class="topbar-drag" aria-hidden="true"></div>
+
+      <div class="topbar-right">
+        <div class="perm-segment" role="group" aria-label="에이전트 실행 권한 모드">
+          <button type="button" class="perm-seg-btn" data-mode="yolo" title="모든 도구·명령 승인 없이 즉시 실행">Yolo</button>
+          <button type="button" class="perm-seg-btn active" data-mode="auto" title="자동 실행 (파괴적 명령만 길게 눌러 승인)">Auto</button>
+          <button type="button" class="perm-seg-btn" data-mode="plan" title="읽기·분석·계획만 허용">Plan</button>
+        </div>
+
+        <button id="toggleCanvasBtn" type="button" class="topbar-pill-btn" title="분할 캔버스 열기/닫기 (Ctrl+\)">
+          <svg class="icon icon-sm" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M9.5 2.5v11"/></svg>
+          <span>캔버스</span>
+        </button>
+
+        <button id="openPaletteBtn" type="button" class="icon-btn" title="명령 팔레트 (Ctrl+K)" aria-label="명령 팔레트">
+          <svg class="icon" viewBox="0 0 18 18"><circle cx="8.2" cy="8.2" r="5"/><path d="M12.2 12.2L15.6 15.6"/></svg>
+        </button>
+
+        <button id="openSettingsBtn" type="button" class="icon-btn" title="설정" aria-label="설정">
+          <svg class="icon" viewBox="0 0 18 18"><circle cx="9" cy="9" r="2.6"/><path d="M9 2.2v1.8M9 14v1.8M2.2 9H4M14 9h1.8M4.2 4.2l1.3 1.3M12.5 12.5l1.3 1.3M13.8 4.2l-1.3 1.3M5.5 12.5l-1.3 1.3"/></svg>
+        </button>
+
+        <div id="winControls" class="win-controls" hidden>
+          <button id="winMinBtn" type="button" class="win-btn" aria-label="최소화">─</button>
+          <button id="winMaxBtn" type="button" class="win-btn" aria-label="최대화">□</button>
+          <button id="winCloseBtn" type="button" class="win-btn close" aria-label="닫기">×</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Main Workspace Body -->
+    <div id="workspaceBody" class="workspace-body">
+      <div id="sidebarScrim" class="sidebar-scrim"></div>
+      <div id="canvasScrim" class="canvas-scrim"></div>
+
+      <!-- Collapsible Left Thread Rail -->
+      <aside class="sidebar" aria-label="대화 목록">
+        <div class="sidebar-top">
+          <button id="newChatBtn" type="button" class="new-chat-btn">
+            <span class="new-chat-btn-left">
+              <svg class="icon icon-sm" viewBox="0 0 16 16"><path d="M8 3v10M3 8h10"/></svg>
+              <span>새 대화</span>
+            </span>
+            <span class="kbd-hint">Ctrl+N</span>
+          </button>
+
+          <label class="sidebar-search">
+            <svg class="icon icon-sm" viewBox="0 0 16 16"><circle cx="7.2" cy="7.2" r="4.5"/><path d="M10.8 10.8L14 14"/></svg>
+            <input id="threadSearchInput" type="search" placeholder="대화 검색…" aria-label="대화 검색">
+          </label>
+        </div>
+
+        <div class="thread-list-wrap">
+          <div class="rail-section-label">최근 스레드</div>
+          <div id="threadList"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <button id="railBrowserBtn" type="button" class="rail-util-btn">
+            <span class="rail-util-left">
+              <svg class="icon icon-sm" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M2 8h12M8 2a9.5 9.5 0 0 1 0 12M8 2a9.5 9.5 0 0 0 0 12"/></svg>
+              <span>내장 브라우저</span>
+            </span>
+            <span class="kbd-hint">Ctrl+\</span>
+          </button>
+
+          <button id="railMemoryBtn" type="button" class="rail-util-btn">
+            <span class="rail-util-left">
+              <svg class="icon icon-sm" viewBox="0 0 16 16"><rect x="3" y="2.5" width="10" height="11" rx="1.8"/><path d="M6 6h4M6 9h4"/></svg>
+              <span>메모리 · 로컬 금고</span>
+            </span>
+          </button>
+
+          <button id="railCrewBtn" type="button" class="rail-util-btn">
+            <span class="rail-util-left">
+              <svg class="icon icon-sm" viewBox="0 0 16 16"><circle cx="5.5" cy="5.5" r="2.2"/><circle cx="11" cy="6.2" r="1.8"/><path d="M2 13a3.6 3.6 0 0 1 7 0M9.2 13a3 3 0 0 1 4.8 0"/></svg>
+              <span>AllCrew 팀</span>
+            </span>
+          </button>
+
+          <button id="railAccountBtn" type="button" class="rail-util-btn rail-account-btn">
+            <span class="rail-util-left">
+              <svg class="icon icon-sm" viewBox="0 0 16 16"><circle cx="8" cy="5.5" r="2.6"/><path d="M3 13.4a5 5 0 0 1 10 0"/></svg>
+              <span id="railAccountLabel">CheapAI · OAuth 연결</span>
+            </span>
+            <span id="railAccountMeta" class="kbd-hint">계정</span>
+          </button>
+
+          <div id="offlineBanner" class="offline-banner" hidden>
+            <span>연결이 끊어졌습니다. 재연결 중…</span>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Primary Chat Canvas -->
+      <main class="chat-stage">
+        <div id="planStripHost" class="plan-strip-host"></div>
+
+        <div class="chat-viewport">
+          <div id="chatScroll" class="chat-scroll">
+            <div id="chatColumn" class="chat-column"></div>
+          </div>
+
+          <button id="scrollBottomBtn" type="button" class="scroll-bottom-btn">
+            <span>최신 메시지로</span>
+            <span>↓</span>
+          </button>
+        </div>
+
+        <!-- Floating Docked Composer -->
+        <section class="composer-dock" aria-label="메시지 작성">
+          <div class="composer-shell">
+            <div id="composerPopover" class="composer-popover" role="listbox" aria-label="명령어 제안"></div>
+
+            <div id="steerBanner" class="steer-banner" hidden>
+              <span>에이전트가 작업 중입니다. 입력 후 즉시 방향을 바꾸거나 다음 턴으로 예약할 수 있습니다.</span>
+              <span class="steer-banner-actions">
+                <button id="steerNowBtn" type="button" class="btn btn-primary" style="height:26px;font-size:11.5px">즉시 방향 전환</button>
+                <button id="queueNextBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px">다음 턴 예약</button>
+              </span>
+            </div>
+
+            <div id="stashBar" class="stash-bar" hidden></div>
+
+            <div class="composer-card">
+              <div id="composerAttachments" class="composer-attachments"></div>
+
+              <textarea
+                id="composerInput"
+                class="composer-textarea"
+                rows="1"
+                placeholder="무엇이든 물어보세요…"
+                aria-label="프롬프트 입력"
+              ></textarea>
+
+              <div class="composer-bar">
+                <div class="composer-bar-left">
+                  <input id="fileAttachInput" type="file" multiple hidden>
+                  <button id="attachBtn" type="button" class="icon-btn" title="파일 첨부" aria-label="파일 첨부">
+                    <svg class="icon" viewBox="0 0 18 18"><path d="M13.5 8.5l-5.6 5.6a3.2 3.2 0 0 1-4.5-4.5l6.2-6.2a2.1 2.1 0 0 1 3 3l-6.1 6.1a1 1 0 0 1-1.4-1.4l5.2-5.2"/></svg>
+                  </button>
+
+                  <div id="modelSelectHost" class="au-dd-slot"></div>
+                  <div id="effortSelectHost" class="au-dd-slot"></div>
+                  <div id="modeSelectHost" class="au-dd-slot"></div>
+                </div>
+
+                <div class="composer-bar-right">
+                  <span id="escAbortHint" class="esc-abort-hint" hidden>ESC 한 번 더 누르면 중단</span>
+
+                  <button id="ctxMeter" type="button" class="ctx-meter" title="현재 스레드 컨텍스트 사용률">
+                    <svg class="ctx-ring" viewBox="0 0 14 14" aria-hidden="true">
+                      <circle cx="7" cy="7" r="5" fill="none" stroke="var(--border-2)" stroke-width="1.8"/>
+                      <circle id="ctxRingProgress" cx="7" cy="7" r="5" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="31.4" stroke-dashoffset="31.4" stroke-linecap="round"/>
+                    </svg>
+                    <span id="ctxMeterPct">0%</span>
+                  </button>
+
+                  <button id="sendBtn" type="button" class="send-btn" title="전송 (Enter)" aria-label="전송">
+                    <svg class="icon icon-sm" viewBox="0 0 16 16"><path d="M8 12.5V3.5M4 7.5L8 3.5l4 4"/></svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Resizable Divider & Contextual Right Split Canvas (Hidden by Default) -->
+      <div id="splitHandle" class="split-handle" role="separator" aria-orientation="vertical" aria-label="분할 크기 조절"></div>
+
+      <aside id="rightCanvas" class="right-canvas" aria-label="컨텍스트 분할 캔버스">
+        <div class="canvas-header">
+          <div id="canvasTabs" class="canvas-tabs" role="tablist">
+            <button type="button" class="canvas-tab active" data-canvas-tab="browser" role="tab">브라우저</button>
+            <button type="button" class="canvas-tab" data-canvas-tab="preview" role="tab">
+              미리보기 <span class="canvas-tab-count" hidden></span>
+            </button>
+            <button type="button" class="canvas-tab" data-canvas-tab="artifact" role="tab">
+              아티팩트 <span class="canvas-tab-count" hidden></span>
+            </button>
+            <button type="button" class="canvas-tab" data-canvas-tab="diff" role="tab">
+              변경사항 <span class="canvas-tab-count" hidden></span>
+            </button>
+            <button type="button" class="canvas-tab" data-canvas-tab="memory" role="tab">메모리 · 금고</button>
+            <button type="button" class="canvas-tab" data-canvas-tab="crew" role="tab">크루</button>
+          </div>
+          <button id="closeCanvasBtn" type="button" class="icon-btn" title="캔버스 닫기" aria-label="캔버스 닫기">×</button>
+        </div>
+
+        <div class="canvas-body">
+          <!-- Browser Pane -->
+          <div class="canvas-pane active" data-pane="browser">
+            <div id="browserTabsBar" class="browser-tabs-bar"></div>
+            <div class="browser-toolbar">
+              <button id="browserBackBtn" type="button" class="icon-btn" title="뒤로" aria-label="뒤로">←</button>
+              <button id="browserForwardBtn" type="button" class="icon-btn" title="앞으로" aria-label="앞으로">→</button>
+              <button id="browserReloadBtn" type="button" class="icon-btn" title="새로고침" aria-label="새로고침">↻</button>
+              <form id="browserUrlForm" style="flex:1 1 auto;display:flex;min-width:0">
+                <input id="browserUrlInput" type="text" class="browser-url-input" placeholder="https://…" aria-label="브라우저 주소">
+              </form>
+              <button id="browserTakeoverBtn" type="button" class="topbar-pill-btn">직접 조작</button>
+            </div>
+            <div id="browserViewportSlot" class="browser-viewport-slot"></div>
+          </div>
+
+          <!-- File & Media Preview Pane (Code / Image / Video / Markdown Preview|Raw) -->
+          <div class="canvas-pane" data-pane="preview">
+            <div id="previewTabsBar" class="browser-tabs-bar"></div>
+            <div id="previewMetaBar" class="preview-meta-bar"></div>
+            <div id="previewStage" class="preview-stage"></div>
+          </div>
+
+          <!-- Artifact Pane -->
+          <div class="canvas-pane" data-pane="artifact">
+            <div id="artifactCanvasBar" class="browser-toolbar"></div>
+            <div id="artifactCanvasStage" style="flex:1 1 auto;min-height:0;display:flex;flex-direction:column"></div>
+          </div>
+
+          <!-- Diff Pane -->
+          <div class="canvas-pane" data-pane="diff">
+            <div id="diffCanvasBody" class="canvas-scroll"></div>
+          </div>
+
+          <!-- Memory & Local Vault Pane -->
+          <div class="canvas-pane" data-pane="memory">
+            <div class="canvas-scroll">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+                <strong style="font-size:13px">장기 메모리 (MEMORY.md)</strong>
+                <button id="saveMemoryBtn" type="button" class="btn btn-primary" style="height:28px;font-size:12px">저장</button>
+              </div>
+              <textarea id="memoryEditor" class="memory-editor" placeholder="AllUse가 기억해야 할 프로젝트 규칙·선호를 기록하세요…"></textarea>
+              <div style="padding-top:8px;border-top:1px solid var(--border-1)">
+                <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px">
+                  <strong style="font-size:13px">로컬 암호화 금고</strong>
+                  <span style="font-size:11.5px;color:var(--ink-3)">기기 내부 보관</span>
+                </div>
+                <div id="vaultList" style="display:flex;flex-direction:column;gap:8px"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- AllCrew / Subagents Pane -->
+          <div class="canvas-pane" data-pane="crew">
+            <div id="crewStatusBody" class="canvas-scroll"></div>
+            <form id="crewPostForm" class="browser-toolbar">
+              <input id="crewPostInput" type="text" class="browser-url-input" placeholder="크루 보드에 메시지 남기기…" aria-label="크루 보드 메시지">
+              <button type="submit" class="btn btn-primary" style="height:29px;font-size:12px">전송</button>
+            </form>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Native Command Palette Modal (Ctrl+K) -->
+  <dialog id="cmdDialog" class="au-dialog palette-dialog" closedby="any" aria-label="명령 팔레트">
+    <div class="palette-input-row">
+      <svg class="icon" viewBox="0 0 18 18" style="color:var(--ink-3)"><circle cx="8.2" cy="8.2" r="5"/><path d="M12.2 12.2L15.6 15.6"/></svg>
+      <input id="paletteInput" type="text" class="palette-input" placeholder="명령어, 스레드, 작업 검색…">
+      <button type="button" class="btn btn-ghost" style="height:24px;font-size:11px;padding:0 8px" onclick="document.getElementById('cmdDialog').close()">ESC</button>
+    </div>
+    <div id="paletteList" class="palette-list"></div>
+  </dialog>
+
+  <!-- Native Settings Modal -->
+  <dialog id="settingsDialog" class="au-dialog" closedby="any" aria-labelledby="settingsTitle">
+    <div class="dialog-head">
+      <h2 id="settingsTitle" class="dialog-title">AllUse 설정</h2>
+      <button type="button" class="icon-btn" aria-label="설정 닫기" onclick="document.getElementById('settingsDialog').close()">×</button>
+    </div>
+
+    <form id="settingsForm" class="dialog-body">
+      <section class="settings-group">
+        <h3 class="settings-group-title">외관 · 테마</h3>
+        <div id="triThemeGroup" class="tri-theme-group" role="group" aria-label="색상 테마">
+          <button type="button" class="tri-opt" data-theme-opt="system">시스템</button>
+          <button type="button" class="tri-opt" data-theme-opt="dark">Obsidian 다크</button>
+          <button type="button" class="tri-opt" data-theme-opt="light">Pure 라이트</button>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h3 class="settings-group-title">계정 · 멀티 프로바이더 OAuth</h3>
+        <div id="cheapaiAuthBox" class="au-auth-box">
+          <div class="au-auth-summary">
+            <strong id="cheapaiAuthTitle">CheapAI 연결 안 됨</strong>
+            <span id="cheapaiAuthSub" class="au-auth-sub">CheapAI 계정으로 로그인하면 모델 카탈로그와 사용량을 자동 동기화합니다.</span>
+          </div>
+          <div class="au-auth-actions">
+            <button id="cheapaiLoginBtn" type="button" class="btn btn-primary">CheapAI 로그인</button>
+            <button id="cheapaiUsageBtn" type="button" class="btn" hidden>사용량 대시보드 ↗</button>
+            <button id="cheapaiLogoutBtn" type="button" class="btn btn-ghost" hidden>로그아웃</button>
+          </div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px;margin-top:8px">
+          <div class="au-auth-box" style="padding:10px 12px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <strong style="font-size:12.5px">OpenAI OAuth</strong>
+              <span id="openaiOAuthStatus" class="mono" style="font-size:11px;color:var(--ink-3)">미연결</span>
+            </div>
+            <div class="au-auth-actions" style="margin-top:6px">
+              <button id="openaiOAuthBtn" type="button" class="btn" style="height:26px;font-size:11.5px">연결</button>
+              <button id="openaiOAuthDisconnectBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px" hidden>해제</button>
+            </div>
+          </div>
+
+          <div class="au-auth-box" style="padding:10px 12px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <strong style="font-size:12.5px">Claude OAuth</strong>
+              <span id="claudeOAuthStatus" class="mono" style="font-size:11px;color:var(--ink-3)">미연결</span>
+            </div>
+            <div class="au-auth-actions" style="margin-top:6px">
+              <button id="claudeOAuthBtn" type="button" class="btn" style="height:26px;font-size:11.5px">연결</button>
+              <button id="claudeOAuthDisconnectBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px" hidden>해제</button>
+            </div>
+          </div>
+
+          <div class="au-auth-box" style="padding:10px 12px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px">
+              <strong style="font-size:12.5px">GitHub CLI</strong>
+              <span id="githubOAuthStatus" class="mono" style="font-size:11px;color:var(--ink-3)">미연결</span>
+            </div>
+            <div class="au-auth-actions" style="margin-top:6px">
+              <button id="githubOAuthBtn" type="button" class="btn" style="height:26px;font-size:11.5px">연결</button>
+              <button id="githubOAuthDisconnectBtn" type="button" class="btn btn-ghost" style="height:26px;font-size:11.5px" hidden>해제</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h3 class="settings-group-title">모델 · API 연결</h3>
+        <div class="field-row">
+          <label for="setBaseUrl">API Base URL</label>
+          <input id="setBaseUrl" type="url" class="field-input mono" placeholder="https://api.cheapai.im/v1">
+        </div>
+        <div class="field-row">
+          <label for="setApiKey">API Key (직접 입력 시에만 사용)</label>
+          <input id="setApiKey" type="password" class="field-input mono" placeholder="cai_••••••••">
+        </div>
+        <div class="settings-field-pair">
+          <div class="field-row">
+            <label for="setModel">기본 모델</label>
+            <input id="setModel" type="text" class="field-input mono" placeholder="gpt-6-astra">
+          </div>
+          <div class="field-row">
+            <label for="setEffortHost-trigger">추론 강도</label>
+            <div id="setEffortHost"></div>
+          </div>
+        </div>
+        <div class="field-row">
+          <label for="setSubagentModelHost-trigger">서브에이전트 기본 모델</label>
+          <div id="setSubagentModelHost"></div>
+        </div>
+        <div style="display:flex;justify-content:flex-end">
+          <button id="testApiBtn" type="button" class="btn">연결 테스트</button>
+        </div>
+        <div id="mediaPinRow" class="au-auth-box" style="margin-top:8px" hidden>
+          <div id="mediaPinList" style="display:flex;flex-direction:column;gap:8px"></div>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h3 class="settings-group-title">에이전트 권한 · 안전 · ARTEX</h3>
+        <div class="field-row">
+          <label for="setPermModeHost-trigger">기본 권한 모드</label>
+          <div id="setPermModeHost"></div>
+        </div>
+        <label class="q-option-label">
+          <input id="setAutoRules" type="checkbox">
+          <span>워크스페이스 규칙(AGENTS.md / GEMINI.md / CLAUDE.md) 자동 로드</span>
+        </label>
+        <label class="q-option-label">
+          <input id="setArtexEnabled" type="checkbox">
+          <span>ARTEX 자율 플래너 · 보안 가드 활성화</span>
+        </label>
+        <label class="q-option-label">
+          <input id="setSelfHeal" type="checkbox">
+          <span>자가 진단·복구(Self-Heal) 엔진 활성화</span>
+        </label>
+      </section>
+
+      <section class="settings-group">
+        <h3 class="settings-group-title">규칙 · 스킬 인스펙터</h3>
+        <div id="rulesInspectorList" class="au-auth-box" style="gap:6px;max-height:160px;overflow:auto">
+          <span style="font-size:12px;color:var(--ink-3)">규칙 목록을 불러오는 중…</span>
+        </div>
+        <div id="skillsInspectorList" class="au-auth-box" style="gap:6px;margin-top:8px;max-height:140px;overflow:auto">
+          <span style="font-size:12px;color:var(--ink-3)">스킬 목록을 불러오는 중…</span>
+        </div>
+      </section>
+
+      <section class="settings-group">
+        <h3 class="settings-group-title">정보 · 업데이트</h3>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <div>
+            <div style="font-weight:600;font-size:13.5px">AllUse Desktop Workbench</div>
+            <div class="mono" style="font-size:11.5px;color:var(--ink-3)">Version 1.0.6 · <a href="/legacy">클래식 워크벤치(/legacy)</a></div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button id="checkUpdateBtn" type="button" class="btn">업데이트 확인</button>
+            <button id="applyUpdateBtn" type="button" class="btn btn-primary" hidden>업데이트 적용</button>
+          </div>
+        </div>
+        <div id="updateResult" class="mono" style="font-size:12px;color:var(--ink-2)"></div>
+      </section>
+    </form>
+
+    <div class="dialog-foot">
+      <button type="button" class="btn btn-ghost" onclick="document.getElementById('settingsDialog').close()">닫기</button>
+      <button type="submit" form="settingsForm" class="btn btn-primary">저장</button>
+    </div>
+  </dialog>
+
+  <!-- First-Run Onboarding Modal -->
+  <dialog id="onboardingDialog" class="au-dialog" closedby="any" aria-labelledby="onboardingTitle">
+    <div class="dialog-head">
+      <h2 id="onboardingTitle" class="dialog-title">AllUse 시작하기</h2>
+      <button type="button" class="icon-btn" aria-label="온보딩 닫기" id="onboardingCloseBtn">×</button>
+    </div>
+    <div class="dialog-body">
+      <section class="settings-group">
+        <h3 class="settings-group-title">1. 화면 테마</h3>
+        <div id="onboardThemeGroup" class="tri-theme-group" role="group" aria-label="초기 화면 테마">
+          <button type="button" class="tri-opt active" data-onboard-theme="dark">Obsidian 다크</button>
+          <button type="button" class="tri-opt" data-onboard-theme="light">Pure 라이트</button>
+        </div>
+      </section>
+      <section class="settings-group">
+        <h3 class="settings-group-title">2. 계정 · GitHub 빠른 연결 (선택)</h3>
+        <div class="au-auth-actions">
+          <button id="onboardCheapAiBtn" type="button" class="btn btn-primary">CheapAI 로그인</button>
+          <button id="onboardGithubBtn" type="button" class="btn">GitHub CLI 연결</button>
+        </div>
+      </section>
+    </div>
+    <div class="dialog-foot">
+      <button id="onboardingDoneBtn" type="button" class="btn btn-primary">시작하기</button>
+    </div>
+  </dialog>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+
+  <script type="module" src="/ui/js/app.js"></script>
+</body>
+</html>

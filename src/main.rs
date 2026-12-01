@@ -23,6 +23,7 @@ pub mod dpi_win32;
 pub mod encoding;
 pub mod file_edit;
 pub mod followups;
+pub mod frontend_assets;
 pub mod github;
 pub mod interactive;
 pub mod llm;

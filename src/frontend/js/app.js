@@ -1,0 +1,1514 @@
+// AllUse v1.0.6 — Application Bootloader, Streaming Feed & Global Shortcuts
+
+import { api, connectSse, isNativeWebView } from "./api.js";
+import { initCanvas } from "./canvas.js";
+import {
+  buildApprovalCard,
+  buildArtifactInlineCard,
+  buildFollowupBar,
+  buildQuestionCard,
+  renderPlanStrip,
+} from "./cards.js";
+import { initComposer } from "./composer.js";
+import { initContextMenu } from "./context-menu.js";
+import { bindCodeCopyDelegation, bindFileLinkDelegation, escapeHtml, renderMarkdownHtml, safeSetHtml } from "./markdown.js";
+import { initDialogs } from "./palette.js";
+import {
+  emitToast,
+  ensureThreadStream,
+  getActiveThread,
+  getState,
+  setState,
+  subscribe,
+  updateThreadStream,
+} from "./store.js";
+import { createThinkingEl, createToolTimelineEl } from "./timeline.js";
+
+let planExpanded = false;
+let userPinnedToBottom = true;
+let renderScheduled = false;
+let sseHasConnectedOnce = false;
+let lastSidebarSig = "";
+let lastHistorySig = "";
+
+function scheduleFeedRender() {
+  if (renderScheduled) return;
+  renderScheduled = true;
+  window.requestAnimationFrame(() => {
+    renderScheduled = false;
+    renderChatFeed(getState());
+  });
+}
+
+function isNearBottom(el) {
+  if (!el) return true;
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+}
+
+function scrollToBottom(force = false) {
+  const scroller = document.getElementById("chatScroll");
+  if (!scroller) return;
+  if (force || userPinnedToBottom) {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+}
+
+function buildUsageBadgeHtml(usage) {
+  if (!usage) return "";
+  const promptTok = Number(usage.context_tokens || usage.input_tokens || 0);
+  const total = promptTok + Number(usage.output_tokens || 0);
+  if (!total) return "";
+  const totalLabel = total >= 1000 ? `${(total / 1000).toFixed(1)}k tok` : `${total} tok`;
+  const ratio =
+    typeof usage.cache_hit_ratio === "number"
+      ? usage.cache_hit_ratio
+      : promptTok > 0 && usage.cache_read_tokens > 0
+        ? usage.cache_read_tokens / promptTok
+        : 0;
+  const hitPct = Math.round(Math.min(1, Math.max(0, ratio)) * 100);
+  const text = hitPct > 0 ? `${totalLabel} · 캐시 ${hitPct}%` : totalLabel;
+  return `<span class="usage-badge">${escapeHtml(text)}</span>`;
+}
+
+function renderSidebar(st) {
+  const shell = document.getElementById("appShell");
+  shell?.classList.toggle("sidebar-collapsed", Boolean(st.sidebarCollapsed));
+
+  const railAccBtn = document.getElementById("railAccountBtn");
+  const railAccLabel = document.getElementById("railAccountLabel");
+  const railAccMeta = document.getElementById("railAccountMeta");
+  if (railAccBtn && railAccLabel && railAccMeta) {
+    const auth = st.auth || {};
+    const oaConnected = Boolean(st.oauthProviders?.openai?.connected || st.oauthProviders?.claude?.connected);
+    const signedIn = Boolean(auth.signedIn || st.config.has_api_key || oaConnected);
+    railAccBtn.classList.toggle("signed-in", signedIn);
+    if (signedIn) {
+      railAccLabel.textContent = auth.username || auth.keyName || (oaConnected ? "OAuth 연결됨" : "CheapAI 계정");
+      railAccMeta.textContent = "연결됨";
+    } else {
+      railAccLabel.textContent = "CheapAI · OAuth 연결";
+      railAccMeta.textContent = "계정";
+    }
+  }
+
+  const listEl = document.getElementById("threadList");
+  if (!listEl) return;
+
+  const q = (st.threadFilter || "").trim().toLowerCase();
+  const sidebarSig = `${q}|${st.activeThreadId}|${st.threads
+    .map((t) => `${t.id}:${t.title || ""}:${st.streamingByThread[t.id]?.active ? 1 : 0}`)
+    .join(";")}`;
+  if (sidebarSig === lastSidebarSig) return;
+  lastSidebarSig = sidebarSig;
+
+  const visible = st.threads.filter((t) =>
+    !q || String(t.title || "").toLowerCase().includes(q),
+  );
+
+  listEl.innerHTML = "";
+  if (!visible.length) {
+    const empty = document.createElement("div");
+    empty.style.cssText = "padding:14px 10px;font-size:12px;color:var(--ink-3)";
+    empty.textContent = q ? "검색 결과가 없습니다." : "아직 대화가 없습니다.";
+    listEl.appendChild(empty);
+    return;
+  }
+
+  for (const thread of visible) {
+    const isActive = thread.id === st.activeThreadId;
+    const isStreaming = Boolean(st.streamingByThread[thread.id]?.active);
+
+    const row = document.createElement("div");
+    row.className = `thread-item${isActive ? " active" : ""}${isStreaming ? " streaming" : ""}`;
+    row.setAttribute("role", "button");
+    row.setAttribute("tabindex", "0");
+    row.dataset.threadId = thread.id;
+
+    const title = document.createElement("span");
+    title.className = "thread-item-title";
+    title.textContent = thread.title || "새 대화";
+
+    const actions = document.createElement("span");
+    actions.className = "thread-item-actions";
+
+    const dupBtn = document.createElement("button");
+    dupBtn.type = "button";
+    dupBtn.className = "thread-mini-btn";
+    dupBtn.title = "대화 복제";
+    dupBtn.textContent = "⧉";
+    dupBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        const res = await api.duplicateThread(thread.id);
+        await reloadThreads(res?.thread?.id || res?.id);
+        emitToast("대화를 복제했습니다.", "ok");
+      } catch {
+        emitToast("대화 복제 실패", "err");
+      }
+    });
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "thread-mini-btn danger";
+    delBtn.title = "대화 삭제";
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      try {
+        await api.deleteThread(thread.id);
+        const remaining = getState().threads.filter((t) => t.id !== thread.id);
+        setState({ threads: remaining });
+        if (getState().activeThreadId === thread.id) {
+          if (remaining[0]) await selectThread(remaining[0].id);
+          else await createNewThread();
+        }
+        emitToast("대화를 삭제했습니다.", "ok");
+      } catch {
+        emitToast("대화 삭제 실패", "err");
+      }
+    });
+
+    actions.append(dupBtn, delBtn);
+    if (isStreaming) {
+      const liveDot = document.createElement("span");
+      liveDot.className = "thread-live-dot";
+      liveDot.setAttribute("aria-hidden", "true");
+      row.append(liveDot, title, actions);
+    } else {
+      row.append(title, actions);
+    }
+
+    row.addEventListener("click", () => selectThread(thread.id));
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        selectThread(thread.id);
+      }
+    });
+
+    listEl.appendChild(row);
+  }
+}
+
+function renderTopbar(st) {
+  const titleBtn = document.getElementById("activeThreadTitle");
+  const active = getActiveThread();
+  if (titleBtn) {
+    titleBtn.textContent = active?.title || "새 대화";
+  }
+
+  const wsChip = document.getElementById("workspaceChip");
+  if (wsChip) {
+    const ws = active?.workspace_path || st.config.default_workspace || "";
+    if (ws) {
+      const parts = ws.replace(/\\/g, "/").split("/").filter(Boolean);
+      wsChip.textContent = parts[parts.length - 1] || ws;
+      wsChip.title = ws;
+      wsChip.hidden = false;
+    } else {
+      wsChip.hidden = true;
+    }
+  }
+
+  document.querySelectorAll(".perm-seg-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.mode === st.config.permission_mode);
+  });
+
+  const canvasBtn = document.getElementById("toggleCanvasBtn");
+  canvasBtn?.classList.toggle("active", Boolean(st.canvasOpen));
+
+  const offlineBanner = document.getElementById("offlineBanner");
+  if (offlineBanner) {
+    offlineBanner.hidden = st.connected || !sseHasConnectedOnce;
+  }
+
+  const winControls = document.getElementById("winControls");
+  if (winControls) {
+    winControls.hidden = !isNativeWebView();
+  }
+}
+
+function renderChatFeed(st) {
+  const feed = document.getElementById("chatColumn");
+  const planHost = document.getElementById("planStripHost");
+  if (!feed) return;
+
+  const tid = st.activeThreadId;
+  const plan = st.plansByThread[tid];
+  renderPlanStrip(planHost, plan, planExpanded, () => {
+    planExpanded = !planExpanded;
+    renderChatFeed(getState());
+  });
+
+  const messages = st.messagesByThread[tid] || [];
+  const stream = st.streamingByThread[tid];
+  const approvals = st.approvalsByThread[tid] || [];
+  const questions = st.questionsByThread[tid] || [];
+  const artifacts = st.artifactsByThread[tid] || [];
+  const followups = st.followupsByThread[tid] || [];
+  const usage = st.usageByThread[tid];
+
+  const hasContent =
+    messages.length > 0 ||
+    stream?.active ||
+    Boolean(stream?.text) ||
+    Boolean(stream?.tools?.length) ||
+    approvals.length > 0 ||
+    questions.length > 0;
+
+  if (!hasContent) {
+    lastHistorySig = "";
+    const welcome = document.createElement("section");
+    welcome.className = "welcome-stage";
+    welcome.innerHTML = `
+      <div class="welcome-emblem" aria-hidden="true">
+        <svg class="icon icon-lg" viewBox="0 0 24 24">
+          <circle cx="12" cy="12" r="8.5" stroke-width="1.5"/>
+          <circle cx="12" cy="12" r="2.2" fill="currentColor" stroke="none"/>
+        </svg>
+      </div>
+      <h1 class="welcome-heading">무엇을 도와드릴까요?</h1>
+    `;
+    feed.replaceChildren(welcome);
+    return;
+  }
+
+  // Persistent two-region feed: finalized history stays untouched at 60fps while live turn streams
+  let historyHost = feed.querySelector(":scope > .chat-history-host");
+  let liveHost = feed.querySelector(":scope > .chat-live-host");
+  if (!historyHost || !liveHost) {
+    historyHost = document.createElement("div");
+    historyHost.className = "chat-history-host";
+    liveHost = document.createElement("div");
+    liveHost.className = "chat-live-host";
+    feed.replaceChildren(historyHost, liveHost);
+    lastHistorySig = "";
+  }
+
+  const historySig = `${tid}|${st.resolvedScheme}|${stream?.active ? 1 : 0}|${usage?.context_tokens || usage?.input_tokens || 0}:${usage?.output_tokens || 0}|${messages
+    .map((m, idx) => `${m.id || idx}:${m.role}:${(m.content || "").length}:${m.tools?.length || 0}:${m.bookmarked ? 1 : 0}`)
+    .join(";")}`;
+
+  if (historySig !== lastHistorySig) {
+    lastHistorySig = historySig;
+    const historyFrag = document.createDocumentFragment();
+
+    messages.forEach((msg, idx) => {
+      const role = msg.role === "user" ? "user" : "assistant";
+      const turn = document.createElement("article");
+      turn.className = `msg-turn ${role}`;
+      turn.dataset.msgId = msg.id || `idx-${idx}`;
+
+      if (role === "user") {
+        if (Array.isArray(msg.attachments) && msg.attachments.length) {
+          const attRow = document.createElement("div");
+          attRow.className = "user-attachments";
+          for (const a of msg.attachments) {
+            const pill = document.createElement("span");
+            pill.className = "att-pill";
+            pill.textContent = a.name || "첨부";
+            attRow.appendChild(pill);
+          }
+          turn.appendChild(attRow);
+        }
+        const bubble = document.createElement("div");
+        bubble.className = "user-bubble";
+        bubble.textContent = msg.content || "";
+        turn.appendChild(bubble);
+
+        const foot = document.createElement("div");
+        foot.className = "turn-footer";
+        foot.innerHTML = `<span class="turn-actions"></span>`;
+        const actWrap = foot.querySelector(".turn-actions");
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "turn-act-btn";
+        copyBtn.textContent = "복사";
+        copyBtn.addEventListener("click", () => {
+          navigator.clipboard?.writeText(msg.content || "").catch(() => {});
+          emitToast("메시지를 복사했습니다.", "ok");
+        });
+
+        const rewindBtn = document.createElement("button");
+        rewindBtn.type = "button";
+        rewindBtn.className = "turn-act-btn";
+        rewindBtn.textContent = "여기서 되감기";
+        rewindBtn.addEventListener("click", async () => {
+          if (!msg.id) return;
+          try {
+            await api.rewindMessage(tid, msg.id);
+            await loadThreadMessages(tid);
+            emitToast("선택한 시점으로 되감았습니다.", "ok");
+          } catch {
+            emitToast("되감기 실패", "err");
+          }
+        });
+
+        actWrap.append(copyBtn, rewindBtn);
+        turn.appendChild(foot);
+      } else {
+        if (msg.thinking) {
+          turn.appendChild(createThinkingEl(msg.thinking, { streaming: false, open: false }));
+        }
+        if (Array.isArray(msg.tools) && msg.tools.length) {
+          turn.appendChild(
+            createToolTimelineEl(msg.tools, {
+              groupKey: msg.id || `msg-${idx}`,
+              streaming: false,
+              onOpenFile: (filePath, opts) => canvasApi.openFilePreview(filePath, opts),
+              onOpenDiff: (diffInfo) => canvasApi.openDiffView(diffInfo),
+            }),
+          );
+        }
+
+        const prose = document.createElement("div");
+        prose.className = "md-prose";
+        safeSetHtml(prose, renderMarkdownHtml(msg.content || ""));
+        turn.appendChild(prose);
+
+        const isLatestAssistant = idx === messages.length - 1 && !stream?.active;
+        const turnUsage = msg.usage || (isLatestAssistant ? usage : null);
+
+        const foot = document.createElement("div");
+        foot.className = "turn-footer";
+        const actWrap = document.createElement("span");
+        actWrap.className = "turn-actions";
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "turn-act-btn";
+        copyBtn.textContent = "복사";
+        copyBtn.addEventListener("click", () => {
+          navigator.clipboard?.writeText(msg.content || "").catch(() => {});
+          emitToast("응답을 복사했습니다.", "ok");
+        });
+
+        const bmBtn = document.createElement("button");
+        bmBtn.type = "button";
+        bmBtn.className = `turn-act-btn${msg.bookmarked ? " bookmarked" : ""}`;
+        bmBtn.textContent = msg.bookmarked ? "★ 저장됨" : "☆ 북마크";
+        bmBtn.addEventListener("click", async () => {
+          if (!msg.id) return;
+          await api.bookmarkMessage(msg.id).catch(() => {});
+          msg.bookmarked = !msg.bookmarked;
+          scheduleFeedRender();
+        });
+
+        actWrap.append(copyBtn, bmBtn);
+        foot.appendChild(actWrap);
+
+        if (turnUsage) {
+          const usageSpan = document.createElement("span");
+          usageSpan.innerHTML = buildUsageBadgeHtml(turnUsage);
+          foot.appendChild(usageSpan);
+        }
+
+        turn.appendChild(foot);
+      }
+
+      historyFrag.appendChild(turn);
+    });
+
+    historyHost.replaceChildren(historyFrag);
+  }
+
+  const frag = document.createDocumentFragment();
+
+  // Live Streaming Turn
+  if (stream && (stream.active || stream.thinking || stream.text || stream.tools?.length)) {
+    const liveTurn = document.createElement("article");
+    liveTurn.className = "msg-turn assistant live-turn";
+
+    if (stream.thinking) {
+      liveTurn.appendChild(
+        createThinkingEl(stream.thinking, {
+          streaming: stream.active && !stream.thinkingDone,
+          elapsedMs: stream.thinkingElapsedMs || Date.now() - (stream.startedAt || Date.now()),
+          open: Boolean(stream.thinkingOpen),
+        }),
+      );
+    }
+
+    if (stream.tools?.length) {
+      liveTurn.appendChild(
+        createToolTimelineEl(stream.tools, {
+          groupKey: `live-${tid}-${stream.startedAt || 0}`,
+          streaming: Boolean(stream.active),
+          onOpenFile: (filePath, opts) => canvasApi.openFilePreview(filePath, opts),
+          onOpenDiff: (diffInfo) => canvasApi.openDiffView(diffInfo),
+        }),
+      );
+    }
+
+    if (stream.text || stream.active) {
+      const prose = document.createElement("div");
+      prose.className = "md-prose";
+      const html = renderMarkdownHtml(stream.text || "");
+      safeSetHtml(prose, html);
+      if (stream.active) {
+        const cursor = document.createElement("span");
+        cursor.className = "stream-cursor";
+        cursor.setAttribute("aria-hidden", "true");
+        prose.appendChild(cursor);
+      }
+      liveTurn.appendChild(prose);
+    }
+
+    frag.appendChild(liveTurn);
+  }
+
+  // Inline Sandboxed Artifact Preview Card (latest artifact in thread)
+  if (artifacts.length) {
+    const latestArt = artifacts[artifacts.length - 1];
+    frag.appendChild(
+      buildArtifactInlineCard(latestArt, (artifactId) => {
+        setState({ activeArtifactId: artifactId });
+        canvasApi.openCanvas("artifact");
+      }),
+    );
+  }
+
+  // Inline Approval Cards (always pinned near composer for immediate action)
+  for (const ap of approvals) {
+    frag.appendChild(
+      buildApprovalCard(ap, async (id, decision) => {
+        try {
+          await api.respondApproval(id, decision);
+          setState((s) => ({
+            ...s,
+            approvalsByThread: {
+              ...s.approvalsByThread,
+              [tid]: (s.approvalsByThread[tid] || []).map((x) =>
+                x.id === id ? { ...x, decision } : x,
+              ),
+            },
+          }));
+          scheduleFeedRender();
+          emitToast(decision === "deny" ? "도구 실행을 거부했습니다." : "도구 실행을 승인했습니다.", "ok");
+        } catch (err) {
+          emitToast(`승인 응답 실패: ${err.message}`, "err");
+        }
+      }),
+    );
+  }
+
+  // Inline Interactive Question & Media Model Picker Cards
+  for (const q of questions) {
+    frag.appendChild(
+      buildQuestionCard(q, async (id, answers, customText, cancelled, rememberDefault = false) => {
+        try {
+          await api.respondQuestion(id, answers, customText, cancelled, rememberDefault);
+          setState((s) => ({
+            ...s,
+            questionsByThread: {
+              ...s.questionsByThread,
+              [tid]: (s.questionsByThread[tid] || []).map((x) =>
+                (x.id || x.question_id) === id
+                  ? {
+                      ...x,
+                      resolved: true,
+                      answers,
+                      selected: answers,
+                      custom_text: customText,
+                      cancelled,
+                      dismissed: cancelled,
+                      remember_default: rememberDefault,
+                    }
+                  : x,
+              ),
+            },
+          }));
+          scheduleFeedRender();
+          emitToast(
+            cancelled
+              ? "선택을 취소했습니다."
+              : rememberDefault
+                ? "선택한 모델을 기본값으로 저장하고 생성을 시작합니다."
+                : "선택을 전달했습니다.",
+            "ok",
+          );
+        } catch (err) {
+          emitToast(`응답 전송 실패: ${err.message}`, "err");
+        }
+      }),
+    );
+  }
+
+  // Post-Turn Follow-Up Chips
+  if (!stream?.active && followups.length) {
+    const bar = buildFollowupBar(followups, (promptText) => sendUserPrompt(promptText));
+    if (bar) frag.appendChild(bar);
+  }
+
+  liveHost.replaceChildren(frag);
+  bindCodeCopyDelegation(feed);
+  bindFileLinkDelegation(feed, (filePath, opts) => canvasApi.openFilePreview(filePath, opts));
+  scrollToBottom(false);
+}
+
+// ── Thread & Chat Actions ───────────────────────────────────────────────────
+async function reloadThreads(preferredId) {
+  const res = await api.listThreads(preferredId || getState().activeThreadId).catch(() => ({}));
+  const threads = Array.isArray(res?.threads) ? res.threads : [];
+  const activeId =
+    preferredId ||
+    res?.selected_thread?.id ||
+    threads[0]?.id ||
+    getState().activeThreadId ||
+    "thread-main";
+  setState({ threads, activeThreadId: activeId });
+  return activeId;
+}
+
+function tryParseJson(raw, fallback = null) {
+  if (raw && typeof raw === "object") return raw;
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Normalizes both flat SQLite ChatMessage rows (role === "tool" with tool_name/tool_args/content)
+ * and pre-grouped assistant messages (msg.tools) into clean renderable turns.
+ * Drops internal "system" rows so they never leak into the chat feed.
+ */
+function normalizePersistedMessages(rawMessages = []) {
+  const out = [];
+  let pendingTools = [];
+
+  for (const m of rawMessages) {
+    if (!m || typeof m !== "object") continue;
+    const role = String(m.role || "").toLowerCase();
+    if (role === "system") continue;
+
+    if (role === "tool") {
+      const argsObj = tryParseJson(m.tool_args, {}) || {};
+      const parsedRes = tryParseJson(m.content, null);
+      const result = parsedRes !== null ? parsedRes : { content: String(m.content || "") };
+      const meta = tryParseJson(m.meta_json, {}) || {};
+      pendingTools.push({
+        id: m.id || `tool-${pendingTools.length}`,
+        name: m.tool_name || meta.tool_name || "tool",
+        arguments: argsObj,
+        status: result?.ok === false ? "error" : "done",
+        ok: result?.ok !== false,
+        duration_ms: Number(meta.duration_ms || result?.duration_ms || 0),
+        result,
+        created_at: m.created_at || 0,
+      });
+      continue;
+    }
+
+    if (role === "user") {
+      if (pendingTools.length) {
+        out.push({
+          id: `tool-group-${pendingTools[0].id}`,
+          thread_id: m.thread_id,
+          role: "assistant",
+          content: "",
+          thinking: "",
+          tools: pendingTools,
+          created_at: pendingTools[0].created_at || m.created_at || 0,
+        });
+        pendingTools = [];
+      }
+      out.push(m);
+      continue;
+    }
+
+    // Assistant message: attach any preceding SQLite tool rows + existing msg.tools
+    const existingTools = Array.isArray(m.tools) ? m.tools : [];
+    const mergedTools = pendingTools.length ? [...pendingTools, ...existingTools] : existingTools;
+    pendingTools = [];
+    out.push({ ...m, tools: mergedTools });
+  }
+
+  if (pendingTools.length) {
+    out.push({
+      id: `tool-group-tail-${pendingTools[0].id}`,
+      role: "assistant",
+      content: "",
+      thinking: "",
+      tools: pendingTools,
+      created_at: pendingTools[0].created_at || 0,
+    });
+  }
+  return out;
+}
+
+function extractDiffsFromMessages(messages = []) {
+  const diffs = [];
+  for (const m of messages) {
+    if (!Array.isArray(m.tools)) continue;
+    for (const t of m.tools) {
+      const udiff = t?.result?.unified_diff || t?.unified_diff;
+      if (udiff) {
+        diffs.push({
+          path: t?.arguments?.path || t?.result?.path || t.name || "file",
+          diff: udiff,
+          ts: (m.created_at || 0) * 1000,
+        });
+      }
+    }
+  }
+  return diffs;
+}
+
+async function loadThreadMessages(threadId) {
+  const [msgRes, planRes, artRes, apRes, qRes] = await Promise.all([
+    api.listMessages(threadId).catch(() => ({ messages: [] })),
+    api.getPlan(threadId).catch(() => ({ plan: null })),
+    api.getArtifacts(threadId).catch(() => ({ artifacts: [] })),
+    api.getApprovals(threadId).catch(() => ({ approvals: [] })),
+    api.getQuestions(threadId).catch(() => ({ questions: [] })),
+  ]);
+
+  const rawMsgs = Array.isArray(msgRes?.messages) ? msgRes.messages : [];
+  const msgs = normalizePersistedMessages(rawMsgs);
+  const hydratedDiffs = extractDiffsFromMessages(msgs);
+
+  setState((s) => ({
+    ...s,
+    messagesByThread: { ...s.messagesByThread, [threadId]: msgs },
+    diffsByThread: { ...s.diffsByThread, [threadId]: hydratedDiffs },
+    plansByThread: planRes?.plan
+      ? { ...s.plansByThread, [threadId]: planRes.plan }
+      : { ...s.plansByThread, [threadId]: null },
+    artifactsByThread: {
+      ...s.artifactsByThread,
+      [threadId]: Array.isArray(artRes?.artifacts) ? artRes.artifacts : [],
+    },
+    approvalsByThread: {
+      ...s.approvalsByThread,
+      [threadId]: Array.isArray(apRes?.approvals) ? apRes.approvals : [],
+    },
+    questionsByThread: {
+      ...s.questionsByThread,
+      [threadId]: Array.isArray(qRes?.questions) ? qRes.questions : [],
+    },
+    contextStatsByThread: msgRes?.context_stats
+      ? { ...s.contextStatsByThread, [threadId]: msgRes.context_stats }
+      : s.contextStatsByThread,
+  }));
+  renderChatFeed(getState());
+  scrollToBottom(true);
+}
+
+async function selectThread(threadId) {
+  if (!threadId) return;
+  planExpanded = false;
+  setState({ activeThreadId: threadId });
+  if (window.innerWidth <= 780) {
+    setState({ sidebarCollapsed: true });
+  }
+  renderChatFeed(getState());
+  await loadThreadMessages(threadId);
+}
+
+async function createNewThread() {
+  try {
+    const res = await api.createThread({ title: "새 대화", mode: getState().mode });
+    const newId = res?.thread?.id || res?.id;
+    await reloadThreads(newId);
+    if (newId) await loadThreadMessages(newId);
+    composerApi.focus();
+  } catch (err) {
+    emitToast(`새 대화 생성 실패: ${err.message}`, "err");
+  }
+}
+
+async function sendUserPrompt(rawPrompt) {
+  const prompt = String(rawPrompt || "").trim();
+  const st = getState();
+  const tid = st.activeThreadId || "thread-main";
+  if (!prompt && !st.attachments.length) return;
+
+  const attachments = [...st.attachments];
+  const optimisticMsg = {
+    id: `local-u-${Date.now()}`,
+    thread_id: tid,
+    role: "user",
+    content: prompt,
+    attachments,
+    created_at: Math.floor(Date.now() / 1000),
+  };
+
+  setState((s) => ({
+    ...s,
+    attachments: [],
+    browserSplitDismissedByThread: {
+      ...s.browserSplitDismissedByThread,
+      [tid]: false,
+    },
+    messagesByThread: {
+      ...s.messagesByThread,
+      [tid]: [...(s.messagesByThread[tid] || []), optimisticMsg],
+    },
+    followupsByThread: { ...s.followupsByThread, [tid]: [] },
+  }));
+
+  updateThreadStream(tid, () => ({
+    active: true,
+    step: 1,
+    startedAt: Date.now(),
+    thinking: "",
+    thinkingOpen: true,
+    thinkingDone: false,
+    thinkingElapsedMs: 0,
+    text: "",
+    tools: [],
+  }));
+
+  userPinnedToBottom = true;
+  scrollToBottom(true);
+
+  try {
+    await api.sendChat({
+      thread_id: tid,
+      prompt,
+      mode: st.mode || "auto",
+      permission_mode: st.config.permission_mode || "auto",
+      model: st.config.model || st.config.models?.[0]?.id || "",
+      effort: st.config.effort,
+      attachments,
+    });
+  } catch (err) {
+    updateThreadStream(tid, (prev) => ({
+      ...prev,
+      active: false,
+      text: prev.text || `요청 전송 실패: ${err.message}`,
+    }));
+    emitToast(`전송 실패: ${err.message}`, "err");
+  }
+}
+
+async function handleLiveSteer(text) {
+  const tid = getState().activeThreadId;
+  if (!text) return;
+  try {
+    await api.steerChat(tid, text);
+    emitToast("실행 중인 에이전트에 방향 전환 지시를 주입했습니다.", "ok");
+  } catch (err) {
+    emitToast(`방향 전환 실패: ${err.message}`, "err");
+  }
+}
+
+async function handleStopTurn() {
+  const tid = getState().activeThreadId;
+  try {
+    await api.stopChat(tid);
+    updateThreadStream(tid, (prev) => ({ ...prev, active: false }));
+    emitToast("에이전트 실행을 중단했습니다.", "info");
+  } catch {}
+}
+
+async function setPermissionMode(mode) {
+  const normalized = mode === "yolo" || mode === "plan" ? mode : "auto";
+  setState((s) => ({ ...s, config: { ...s.config, permission_mode: normalized } }));
+  await api.saveConfig({ permission_mode: normalized }).catch(() => {});
+  const labels = { yolo: "Yolo (전체 권한)", auto: "Auto", plan: "Plan (계획 전용)" };
+  emitToast(`권한 모드: ${labels[normalized] || normalized}`, "ok");
+}
+
+async function handleSlashAction(cmd) {
+  const tid = getState().activeThreadId;
+  if (cmd === "/browser") {
+    canvasApi.openCanvas("browser");
+    return;
+  }
+  if (cmd === "/yolo") {
+    await setPermissionMode("yolo");
+    composerApi.focus();
+    return;
+  }
+  if (cmd === "/auto") {
+    await setPermissionMode("auto");
+    composerApi.focus();
+    return;
+  }
+  if (cmd === "/plan") {
+    await setPermissionMode("plan");
+    composerApi.focus();
+    return;
+  }
+  if (cmd === "/clear") {
+    await api.clearThread(tid).catch(() => {});
+    setState((s) => ({
+      ...s,
+      messagesByThread: { ...s.messagesByThread, [tid]: [] },
+      plansByThread: { ...s.plansByThread, [tid]: null },
+      approvalsByThread: { ...s.approvalsByThread, [tid]: [] },
+      questionsByThread: { ...s.questionsByThread, [tid]: [] },
+      artifactsByThread: { ...s.artifactsByThread, [tid]: [] },
+      diffsByThread: { ...s.diffsByThread, [tid]: [] },
+      followupsByThread: { ...s.followupsByThread, [tid]: [] },
+      usageByThread: { ...s.usageByThread, [tid]: null },
+      contextStatsByThread: {
+        ...s.contextStatsByThread,
+        [tid]: { estimated_tokens: 0, message_count: 0, total_chars: 0 },
+      },
+    }));
+    renderChatFeed(getState());
+    emitToast("현재 대화를 비웠습니다.", "ok");
+    return;
+  }
+  if (cmd === "/settings") {
+    dialogsApi.openSettings();
+    return;
+  }
+  composerApi.setPrompt(`${cmd} `);
+}
+
+// ── SSE Real-Time Event Processor ───────────────────────────────────────────
+function handleSseEvent(ev) {
+  if (!ev || typeof ev !== "object") return;
+  const type = ev.type;
+  const tid = ev.thread_id || getState().activeThreadId;
+
+  if (type === "connected" || type === "ping") {
+    setState({ connected: true });
+    return;
+  }
+
+  if (type === "config_updated") {
+    const { type: _t, ts: _ts, ...cfgPatch } = ev.config || ev;
+    setState((s) => ({ ...s, config: { ...s.config, ...cfgPatch } }));
+    return;
+  }
+
+  if (type === "auth_updated") {
+    const { type: _t, ts: _ts, ...authPatch } = ev;
+    setState((s) => ({ ...s, auth: { ...s.auth, ...authPatch } }));
+    if (authPatch.signedIn || authPatch.connected) {
+      emitToast(`${authPatch.username || authPatch.keyName || "CheapAI 계정"} 연결 완료`, "ok", 3400);
+    }
+    return;
+  }
+
+  if (type === "auth_revoked") {
+    setState((s) => ({
+      ...s,
+      auth: { ...s.auth, signedIn: false, username: "", keyName: "" },
+      config: { ...s.config, signed_in: false, has_api_key: false, auth_source: "none" },
+    }));
+    emitToast(ev.message || "계정 연결이 해제되었습니다. 다시 로그인해 주세요.", "err", 5500);
+    return;
+  }
+
+  if (type === "browser_update") {
+    // Respect AllUse background-browser no-autoopen policy (cbab2c7/33501b5):
+    // update browser state cleanly without forcibly popping open a closed canvas.
+    setState((s) => ({ ...s, browser: { ...s.browser, ...ev } }));
+    return;
+  }
+
+  if (type === "thinking_delta") {
+    updateThreadStream(tid, (prev) => ({
+      ...prev,
+      active: true,
+      thinking: prev.thinking + (ev.delta || ""),
+      thinkingElapsedMs: Date.now() - (prev.startedAt || Date.now()),
+    }));
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "text_delta") {
+    updateThreadStream(tid, (prev) => ({
+      ...prev,
+      active: true,
+      thinkingDone: true,
+      thinkingOpen: false,
+      text: prev.text + (ev.delta || ""),
+    }));
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "tool_start") {
+    const toolName = ev.name || ev.tool_name || "tool";
+    const call = {
+      id: ev.tool_call_id || `tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      name: toolName,
+      arguments: ev.arguments || {},
+      status: "running",
+      startedAt: Date.now(),
+    };
+    updateThreadStream(tid, (prev) => ({
+      ...prev,
+      active: true,
+      thinkingDone: true,
+      thinkingOpen: false,
+      tools: [...prev.tools, call],
+    }));
+    // Background browser tools must never forcibly open a closed canvas (AllUse policy cbab2c7/33501b5).
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "tool_done") {
+    const name = ev.name || ev.tool_name || "";
+    const result = ev.result ?? ev.output ?? null;
+    const ok = ev.ok !== false && result?.ok !== false;
+    const duration_ms = Number(ev.duration_ms || 0);
+    const unifiedDiff = result?.unified_diff || ev.unified_diff || "";
+
+    updateThreadStream(tid, (prev) => {
+      const tools = [...prev.tools];
+      let idx = tools.findLastIndex(
+        (t) =>
+          (ev.tool_call_id && t.id === ev.tool_call_id) ||
+          (t.name === name && t.status === "running"),
+      );
+      if (idx === -1) {
+        tools.push({
+          id: ev.tool_call_id || `tc-${Date.now()}`,
+          name,
+          arguments: ev.arguments || {},
+          status: ok ? "done" : "error",
+          ok,
+          result,
+          duration_ms,
+        });
+      } else {
+        tools[idx] = {
+          ...tools[idx],
+          status: ok ? "done" : "error",
+          ok,
+          result,
+          duration_ms: duration_ms || Date.now() - (tools[idx].startedAt || Date.now()),
+        };
+      }
+      return { ...prev, tools };
+    });
+
+    if (unifiedDiff) {
+      const path = ev.arguments?.path || result?.path || name;
+      setState((s) => ({
+        ...s,
+        diffsByThread: {
+          ...s.diffsByThread,
+          [tid]: [...(s.diffsByThread[tid] || []), { path, diff: unifiedDiff, ts: Date.now() }],
+        },
+      }));
+    }
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "plan_updated") {
+    setState((s) => ({
+      ...s,
+      plansByThread: {
+        ...s.plansByThread,
+        [tid]: ev.plan || { title: ev.title || "작업 계획", steps: ev.steps || [] },
+      },
+    }));
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "approval_request") {
+    const ap = ev.approval || ev;
+    setState((s) => {
+      const existing = s.approvalsByThread[tid] || [];
+      if (existing.some((x) => x.id === ap.id)) return s;
+      return {
+        ...s,
+        approvalsByThread: { ...s.approvalsByThread, [tid]: [...existing, ap] },
+      };
+    });
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "approval_resolved") {
+    setState((s) => ({
+      ...s,
+      approvalsByThread: {
+        ...s.approvalsByThread,
+        [tid]: (s.approvalsByThread[tid] || []).map((x) =>
+          x.id === ev.id ? { ...x, decision: ev.decision } : x,
+        ),
+      },
+    }));
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "question_request") {
+    const rawQ = ev.question_card || ev;
+    const q = { ...rawQ, id: rawQ.id || rawQ.question_id };
+    setState((s) => {
+      const existing = s.questionsByThread[tid] || [];
+      if (existing.some((x) => (x.id || x.question_id) === q.id)) return s;
+      return {
+        ...s,
+        questionsByThread: { ...s.questionsByThread, [tid]: [...existing, q] },
+      };
+    });
+    scheduleFeedRender();
+    scrollToBottom();
+    return;
+  }
+
+  if (type === "question_resolved") {
+    const qid = ev.id || ev.question_id;
+    const ans = ev.answer || ev;
+    setState((s) => ({
+      ...s,
+      questionsByThread: {
+        ...s.questionsByThread,
+        [tid]: (s.questionsByThread[tid] || []).map((x) =>
+          (x.id || x.question_id) === qid
+            ? {
+                ...x,
+                resolved: true,
+                answers: ans.selected || ans.answers || [],
+                selected: ans.selected || ans.answers || [],
+                custom_text: ans.custom_text || "",
+                cancelled: Boolean(ans.dismissed || ans.cancelled),
+                remember_default: Boolean(ans.remember_default),
+              }
+            : x,
+        ),
+      },
+    }));
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "media_generated") {
+    const fname = ev.filename || "생성 파일";
+    emitToast(`${ev.kind === "video" ? "영상" : "이미지"} 생성 완료 · ${fname}`, "ok", 3600);
+    if (ev.file_path && tid === getState().activeThreadId) {
+      const norm = String(ev.file_path).replace(/\\/g, "/");
+      const linkMd = `\n\n생성 완료: [${fname}](file:///${norm.replace(/^\/+/, "")})\n`;
+      updateThreadStream(tid, (prev) => ({
+        ...prev,
+        text: prev.text.includes(norm) ? prev.text : `${prev.text}${linkMd}`,
+      }));
+      scheduleFeedRender();
+    }
+    return;
+  }
+
+  if (type === "artifact_upsert") {
+    const art = ev.artifact || ev;
+    if (!art?.id) return;
+    setState((s) => {
+      const cur = s.artifactsByThread[tid] || [];
+      const next = cur.some((a) => a.id === art.id)
+        ? cur.map((a) => (a.id === art.id ? art : a))
+        : [...cur, art];
+      return {
+        ...s,
+        activeArtifactId: art.id,
+        artifactsByThread: { ...s.artifactsByThread, [tid]: next },
+      };
+    });
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "turn_usage") {
+    setState((s) => ({
+      ...s,
+      usageByThread: { ...s.usageByThread, [tid]: ev },
+      contextStatsByThread: ev.context_stats
+        ? { ...s.contextStatsByThread, [tid]: ev.context_stats }
+        : s.contextStatsByThread,
+    }));
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "context_compacted") {
+    setState((s) => ({
+      ...s,
+      usageByThread: { ...s.usageByThread, [tid]: null },
+      contextStatsByThread: ev.context_stats
+        ? { ...s.contextStatsByThread, [tid]: ev.context_stats }
+        : s.contextStatsByThread,
+    }));
+    if (ev.compacted !== false) {
+      emitToast("대화 컨텍스트를 핵심 요약으로 압축했습니다.", "ok");
+    }
+    return;
+  }
+
+  if (type === "followup_suggestions") {
+    const list = Array.isArray(ev.suggestions) ? ev.suggestions : [];
+    setState((s) => ({
+      ...s,
+      followupsByThread: { ...s.followupsByThread, [tid]: list },
+    }));
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "turn_done" || type === "turn_error") {
+    const stream = ensureThreadStream(tid);
+    const finalText = ev.content || ev.final_text || stream.text || (ev.error ? `오류: ${ev.error}` : "");
+    const finalizedMsg = {
+      id: ev.message_id || `asst-${Date.now()}`,
+      thread_id: tid,
+      role: "assistant",
+      content: finalText,
+      thinking: stream.thinking,
+      tools: stream.tools,
+      usage: getState().usageByThread[tid] || null,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+
+    setState((s) => ({
+      ...s,
+      contextStatsByThread: ev.context_stats
+        ? { ...s.contextStatsByThread, [tid]: ev.context_stats }
+        : s.contextStatsByThread,
+      messagesByThread: finalText || stream.tools.length
+        ? {
+            ...s.messagesByThread,
+            [tid]: [...(s.messagesByThread[tid] || []), finalizedMsg],
+          }
+        : s.messagesByThread,
+      streamingByThread: {
+        ...s.streamingByThread,
+        [tid]: {
+          active: false,
+          step: 0,
+          startedAt: 0,
+          thinking: "",
+          thinkingOpen: false,
+          thinkingDone: true,
+          thinkingElapsedMs: 0,
+          text: "",
+          tools: [],
+        },
+      },
+    }));
+    scheduleFeedRender();
+  }
+}
+
+// ── Initialize Modules & Global Event Listeners ─────────────────────────────
+const canvasApi = initCanvas();
+const dialogsApi = initDialogs({
+  onNewThread: createNewThread,
+  onSelectThread: selectThread,
+  onToggleCanvas: (tab) => canvasApi.toggleCanvas(tab),
+  onSlashAction: handleSlashAction,
+  onSetPermissionMode: setPermissionMode,
+});
+const composerApi = initComposer({
+  onSend: sendUserPrompt,
+  onSteer: handleLiveSteer,
+  onStop: handleStopTurn,
+  onSlashAction: handleSlashAction,
+  onOpenSettings: () => dialogsApi.openSettings(),
+});
+
+initContextMenu({
+  onRenameThread: async (thread) => {
+    const next = window.prompt("스레드 이름을 입력하세요:", thread.title || "");
+    if (next === null || !next.trim() || next.trim() === thread.title) return;
+    try {
+      await api.renameThread(thread.id, next.trim());
+      setState((s) => ({
+        ...s,
+        threads: s.threads.map((t) => (t.id === thread.id ? { ...t, title: next.trim() } : t)),
+      }));
+      emitToast("스레드 이름을 변경했습니다.", "ok");
+    } catch {
+      emitToast("이름 변경 실패", "err");
+    }
+  },
+  onDuplicateThread: async (thread) => {
+    try {
+      const res = await api.duplicateThread(thread.id);
+      await reloadThreads(res?.thread?.id || res?.id);
+      emitToast("대화를 복제했습니다.", "ok");
+    } catch {
+      emitToast("대화 복제 실패", "err");
+    }
+  },
+  onDeleteThread: async (thread) => {
+    try {
+      await api.deleteThread(thread.id);
+      const remaining = getState().threads.filter((t) => t.id !== thread.id);
+      setState({ threads: remaining });
+      if (getState().activeThreadId === thread.id) {
+        if (remaining[0]) await selectThread(remaining[0].id);
+        else await createNewThread();
+      }
+      emitToast("대화를 삭제했습니다.", "ok");
+    } catch {
+      emitToast("대화 삭제 실패", "err");
+    }
+  },
+  onNewThread: createNewThread,
+  onClearThread: () => handleSlashAction("/clear"),
+  onOpenSettings: () => dialogsApi.openSettings(),
+  onRewindMessage: async (msgId) => {
+    const tid = getState().activeThreadId;
+    try {
+      await api.rewindMessage(tid, msgId);
+      await loadThreadMessages(tid);
+      renderChatFeed(getState());
+      emitToast("선택한 시점으로 되돌렸습니다.", "ok");
+    } catch {
+      emitToast("되돌리기 실패", "err");
+    }
+  },
+  onOpenArtifact: (artifactId) => {
+    setState({ activeArtifactId: artifactId });
+    canvasApi.openCanvas("artifact");
+  },
+  onRefreshBrowserTab: async (tabId) => {
+    const tid = getState().activeThreadId;
+    await api.browserAction({ thread_id: tid, action: "switch_tab", tab_id: tabId }).catch(() => {});
+    await api.browserAction({ thread_id: tid, action: "reload" }).catch(() => {});
+  },
+  onCloseBrowserTab: async (tabId) => {
+    const tid = getState().activeThreadId;
+    const res = await api.browserAction({ thread_id: tid, action: "close_tab", tab_id: tabId }).catch(() => null);
+    if (res) {
+      setState((s) => ({ ...s, browser: { ...s.browser, ...res } }));
+    }
+  },
+});
+
+let lastObservedScheme = getState().resolvedScheme;
+subscribe((st) => {
+  renderTopbar(st);
+  renderSidebar(st);
+  composerApi.syncUI(st);
+  canvasApi.syncUI(st);
+  dialogsApi.syncAuthUI(st);
+  if (st.resolvedScheme !== lastObservedScheme) {
+    lastObservedScheme = st.resolvedScheme;
+    scheduleFeedRender();
+  }
+});
+
+// Bind delegated chat feed interactions once at startup so file links & copy buttons work in all states
+const chatColumnEl = document.getElementById("chatColumn");
+if (chatColumnEl) {
+  bindCodeCopyDelegation(chatColumnEl);
+  bindFileLinkDelegation(chatColumnEl, (filePath, opts) => canvasApi.openFilePreview(filePath, opts));
+}
+
+// Auto-collapse sidebar on narrow viewport resize and restore cleanly on expand
+let lastWasCompact = window.innerWidth <= 780;
+let sidebarAutoCollapsed = false;
+window.addEventListener("resize", () => {
+  const st = getState();
+  const isCompact = window.innerWidth <= 780;
+  const needsCanvasRoom = st.canvasOpen && window.innerWidth <= 1180;
+  if ((isCompact || needsCanvasRoom) && !st.sidebarCollapsed) {
+    sidebarAutoCollapsed = true;
+    setState({ sidebarCollapsed: true });
+  } else if (!isCompact && !needsCanvasRoom && sidebarAutoCollapsed && st.sidebarCollapsed) {
+    sidebarAutoCollapsed = false;
+    setState({ sidebarCollapsed: false });
+  }
+  lastWasCompact = isCompact;
+});
+
+// Wire Chrome Buttons
+document.getElementById("sidebarToggleBtn")?.addEventListener("click", () => {
+  sidebarAutoCollapsed = false;
+  const st = getState();
+  const nextCollapsed = !st.sidebarCollapsed;
+  if (!nextCollapsed && st.canvasOpen && window.innerWidth <= 980) {
+    canvasApi.closeCanvas();
+  }
+  setState({ sidebarCollapsed: nextCollapsed });
+});
+document.getElementById("sidebarScrim")?.addEventListener("click", () => {
+  setState({ sidebarCollapsed: true });
+});
+document.getElementById("newChatBtn")?.addEventListener("click", createNewThread);
+document.getElementById("threadSearchInput")?.addEventListener("input", (e) => {
+  setState({ threadFilter: e.target.value });
+});
+document.getElementById("toggleCanvasBtn")?.addEventListener("click", () => {
+  canvasApi.toggleCanvas();
+});
+document.getElementById("openPaletteBtn")?.addEventListener("click", () => {
+  dialogsApi.openPalette();
+});
+document.getElementById("openSettingsBtn")?.addEventListener("click", () => {
+  dialogsApi.openSettings();
+});
+document.getElementById("railBrowserBtn")?.addEventListener("click", () => {
+  canvasApi.openCanvas("browser");
+});
+document.getElementById("railMemoryBtn")?.addEventListener("click", () => {
+  canvasApi.openCanvas("memory");
+});
+document.getElementById("railCrewBtn")?.addEventListener("click", () => {
+  canvasApi.openCanvas("crew");
+});
+document.getElementById("railAccountBtn")?.addEventListener("click", () => {
+  dialogsApi.openSettings();
+});
+
+document.querySelectorAll(".perm-seg-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setPermissionMode(btn.dataset.mode));
+});
+
+// Inline Thread Rename
+document.getElementById("activeThreadTitle")?.addEventListener("click", async () => {
+  const active = getActiveThread();
+  if (!active) return;
+  const next = window.prompt("스레드 이름을 입력하세요:", active.title || "");
+  if (next === null || !next.trim() || next.trim() === active.title) return;
+  try {
+    await api.renameThread(active.id, next.trim());
+    setState((s) => ({
+      ...s,
+      threads: s.threads.map((t) => (t.id === active.id ? { ...t, title: next.trim() } : t)),
+    }));
+  } catch {
+    emitToast("이름 변경 실패", "err");
+  }
+});
+
+// Native Frameless Window Drag & Controls
+document.getElementById("topbarDrag")?.addEventListener("pointerdown", (e) => {
+  if (e.button === 0 && isNativeWebView()) api.windowControl("drag");
+});
+document.getElementById("winMinBtn")?.addEventListener("click", () => api.windowControl("minimize"));
+document.getElementById("winMaxBtn")?.addEventListener("click", () => api.windowControl("toggle_maximize"));
+document.getElementById("winCloseBtn")?.addEventListener("click", () => api.windowControl("close"));
+
+// Smart Scroll-to-Bottom Pill
+const chatScroll = document.getElementById("chatScroll");
+const scrollBottomBtn = document.getElementById("scrollBottomBtn");
+chatScroll?.addEventListener("scroll", () => {
+  userPinnedToBottom = isNearBottom(chatScroll);
+  scrollBottomBtn?.classList.toggle("visible", !userPinnedToBottom);
+});
+scrollBottomBtn?.addEventListener("click", () => {
+  userPinnedToBottom = true;
+  scrollToBottom(true);
+  scrollBottomBtn.classList.remove("visible");
+});
+
+// Global Keyboard Shortcuts
+window.addEventListener("keydown", (e) => {
+  if (e.isComposing || e.keyCode === 229) return;
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === "k") {
+    e.preventDefault();
+    dialogsApi.openPalette();
+  } else if (mod && e.key.toLowerCase() === "n") {
+    e.preventDefault();
+    createNewThread();
+  } else if (mod && e.key.toLowerCase() === "b") {
+    e.preventDefault();
+    setState((s) => ({ ...s, sidebarCollapsed: !s.sidebarCollapsed }));
+  } else if (mod && e.key === "\\") {
+    e.preventDefault();
+    canvasApi.toggleCanvas();
+  }
+});
+
+// Boot Sequence
+async function boot() {
+  // Collapse sidebar cleanly on compact initial viewport
+  if (window.innerWidth <= 780) {
+    sidebarAutoCollapsed = true;
+    setState({ sidebarCollapsed: true });
+  }
+
+  try {
+    const status = await api.getStatus();
+    if (status?.config) {
+      setState((s) => ({
+        ...s,
+        connected: true,
+        productName: status.product_name || "AllUse",
+        version: status.version || "1.0.6",
+        platformBadge: status.platform_badge || "",
+        config: { ...s.config, ...status.config },
+        browser: status.browser ? { ...s.browser, ...status.browser } : s.browser,
+        canvasRatio: Number(status.config.browser_width_ratio || 0.46),
+        canvasOpen: Boolean(status.config.split_browser_open && isNativeWebView()),
+      }));
+    }
+    const [authStatus, oauthStatus, ghStatus] = await Promise.all([
+      api.getAuthStatus().catch(() => null),
+      api.getOAuthStatus().catch(() => null),
+      api.getGithubStatus().catch(() => null),
+    ]);
+    setState((s) => {
+      const providers = oauthStatus?.providers || oauthStatus || {};
+      return {
+        ...s,
+        auth: authStatus && typeof authStatus === "object" ? { ...s.auth, ...authStatus } : s.auth,
+        oauthProviders: {
+          openai: providers?.openai || s.oauthProviders.openai,
+          claude: providers?.claude || s.oauthProviders.claude,
+        },
+        githubAuth: ghStatus
+          ? { connected: Boolean(ghStatus.connected || ghStatus.authenticated), username: ghStatus.username || ghStatus.account || "" }
+          : s.githubAuth,
+      };
+    });
+    const curCfg = getState().config;
+    if (curCfg.base_url || curCfg.has_api_key) {
+      api
+        .refreshModels()
+        .then((cat) => {
+          if (Array.isArray(cat?.chatModels) && cat.chatModels.length) {
+            setState((s) => ({
+              ...s,
+              config: { ...s.config, models: cat.chatModels },
+            }));
+          }
+        })
+        .catch(() => {});
+    }
+    dialogsApi.openOnboardingIfNeeded();
+  } catch (err) {
+    console.warn("[AllUse boot] status fetch error:", err);
+  }
+
+  const activeId = await reloadThreads();
+  await loadThreadMessages(activeId);
+  renderChatFeed(getState());
+
+  let sseWasDisconnected = false;
+  connectSse({
+    onEvent: handleSseEvent,
+    onStatus: (ok) => {
+      if (!ok) {
+        if (sseHasConnectedOnce) sseWasDisconnected = true;
+        setState({ connected: false });
+        return;
+      }
+      const needsResync = sseHasConnectedOnce && sseWasDisconnected;
+      sseHasConnectedOnce = true;
+      sseWasDisconnected = false;
+      setState({ connected: true });
+      if (needsResync) {
+        const tid = getState().activeThreadId;
+        if (tid) {
+          loadThreadMessages(tid).then(() => {
+            // Clear stale streaming indicator if backend no longer reports an active turn
+            updateThreadStream(tid, (prev) => ({ ...prev, active: false }));
+            scheduleFeedRender();
+          }).catch(() => {});
+        }
+      }
+    },
+  });
+}
+
+boot();

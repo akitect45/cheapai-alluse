@@ -1,0 +1,232 @@
+/* AllUse v1.0.6 — Strict Monochrome Design Tokens (Obsidian Dark × Pure Light)
+ * 100% Achromatic Palette preserved from AllUse Workbench:
+ * - Obsidian Dark: #0d0d0d frame · #141414 rail · #171717 canvas · #212121 surface · #ececec text · #ffffff accent
+ * - Pure Light:    #f2f2f2 frame · #f7f7f7 rail · #ffffff canvas · #f0f0f0 surface · #141414 text · #141414 accent
+ * - Zero champagne/beige tints, zero glossy bevels, adaptive color-scheme & data-skin sync.
+ */
+
+@font-face {
+  font-family: "Pretendard Variable";
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  src: url("/assets/PretendardVariable.woff2") format("woff2-variations");
+}
+
+:root {
+  color-scheme: dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]),
+  &[data-skin="obsidian"] {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]),
+  &[data-skin="light"] {
+    color-scheme: light;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light dark"]) {
+    color-scheme: light dark;
+  }
+
+  /* Surfaces (AllUse Pure Light / AllUse Obsidian Dark) */
+  --bg-frame: light-dark(#f2f2f2, #0d0d0d);
+  --bg-canvas: light-dark(#ffffff, #171717);
+  --bg-rail: light-dark(#f7f7f7, #141414);
+  --bg-surface: light-dark(#ffffff, #212121);
+  --bg-surface-2: light-dark(#f0f0f0, #1e1e1e);
+  --bg-hover: light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.06));
+  --bg-active: light-dark(rgba(0, 0, 0, 0.09), rgba(255, 255, 255, 0.11));
+  --bg-code: light-dark(#f5f5f5, #111111);
+  --bg-user-bubble: light-dark(#efefef, #2a2a2a);
+
+  /* Ink / Typography */
+  --ink-1: light-dark(#141414, #ececec);
+  --ink-2: light-dark(#595959, #9b9b9b);
+  --ink-3: light-dark(#8c8c8c, #666666);
+  --ink-inverse: light-dark(#ffffff, #0d0d0d);
+
+  /* Hairline Borders — strict monochrome */
+  --border-1: light-dark(#e3e3e3, #282828);
+  --border-2: light-dark(rgba(0, 0, 0, 0.16), rgba(255, 255, 255, 0.16));
+  --border-focus: light-dark(#737373, #525252);
+
+  /* Strict Monochrome Accent & Restrained Semantic Signals */
+  --accent: light-dark(#141414, #ffffff);
+  --accent-soft: light-dark(rgba(20, 20, 20, 0.08), rgba(255, 255, 255, 0.11));
+  --accent-border: light-dark(rgba(20, 20, 20, 0.22), rgba(255, 255, 255, 0.24));
+
+  --ok: light-dark(#1f7a4c, #62c38e);
+  --ok-soft: light-dark(rgba(31, 122, 76, 0.1), rgba(98, 195, 142, 0.12));
+  --warn: light-dark(#a46818, #e2a857);
+  --warn-soft: light-dark(rgba(164, 104, 24, 0.11), rgba(226, 168, 87, 0.13));
+  --danger: light-dark(#b93838, #e36d6d);
+  --danger-soft: light-dark(rgba(185, 56, 56, 0.1), rgba(227, 109, 109, 0.14));
+
+  /* Diff colors */
+  --diff-add-bg: light-dark(rgba(31, 122, 76, 0.1), rgba(98, 195, 142, 0.12));
+  --diff-add-ink: light-dark(#145c37, #88d8ac);
+  --diff-del-bg: light-dark(rgba(185, 56, 56, 0.1), rgba(227, 109, 109, 0.13));
+  --diff-del-ink: light-dark(#8e2626, #f09595);
+
+  /* Elevation */
+  --shadow-sm: light-dark(
+    0 2px 8px rgba(0, 0, 0, 0.06),
+    0 2px 10px rgba(0, 0, 0, 0.35)
+  );
+  --shadow-md: light-dark(
+    0 10px 28px rgba(0, 0, 0, 0.12),
+    0 12px 32px rgba(0, 0, 0, 0.55)
+  );
+  --shadow-lg: light-dark(
+    0 18px 48px rgba(0, 0, 0, 0.16),
+    0 24px 64px rgba(0, 0, 0, 0.68)
+  );
+
+  /* Typography */
+  --font-sans: "Pretendard Variable", "Segoe UI Variable", "Segoe UI", "Malgun Gothic", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "Pretendard Variable", "Malgun Gothic", monospace;
+
+  /* Geometry */
+  --topbar-h: 42px;
+  --rail-w: 256px;
+  --chat-max-w: 780px;
+  --r-xs: 6px;
+  --r-sm: 10px;
+  --r-md: 14px;
+  --r-lg: 18px;
+  --r-pill: 999px;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 140ms;
+  --dur-med: 220ms;
+
+  /* Native browser UI theming */
+  accent-color: var(--accent);
+  scrollbar-color: light-dark(#a0a0a0 #f7f7f7, #4a4a4a #141414);
+  scrollbar-width: auto;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-canvas);
+  color: var(--ink-1);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.6;
+  word-break: keep-all;
+  overflow-wrap: break-word;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+::selection {
+  background: var(--accent-soft);
+  color: var(--ink-1);
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+  user-select: none;
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+button:focus-visible,
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+a {
+  color: var(--ink-1);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  display: inline-block;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.icon-sm {
+  width: 14px;
+  height: 14px;
+}
+
+.icon-lg {
+  width: 18px;
+  height: 18px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
