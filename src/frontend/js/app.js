@@ -1,6 +1,6 @@
-// AllUse v1.0.6 — Application Bootloader, Streaming Feed & Global Shortcuts
+// AllUse v1.0.7 — Application Bootloader, Streaming Feed & Global Shortcuts
 
-import { api, connectSse, isNativeWebView } from "./api.js";
+import { api, connectSse, isNativeWebView, withBasePath } from "./api.js";
 import { initCanvas } from "./canvas.js";
 import {
   buildApprovalCard,
@@ -1314,6 +1314,7 @@ initContextMenu({
       setState((s) => ({ ...s, browser: { ...s.browser, ...res } }));
     }
   },
+  onCloseCanvas: () => canvasApi.closeCanvas(),
 });
 
 let lastObservedScheme = getState().resolvedScheme;
@@ -1461,14 +1462,23 @@ async function boot() {
     setState({ sidebarCollapsed: true });
   }
 
+  const legacyLink = document.getElementById("legacyWorkbenchLink");
+  if (legacyLink) {
+    legacyLink.setAttribute("href", withBasePath("/legacy"));
+  }
+
   try {
     const status = await api.getStatus();
     if (status?.config) {
+      const resolvedVersion = status.version || getState().version || "1.0.7";
+      const verEl = document.getElementById("settingsVersionText");
+      if (verEl) verEl.textContent = `Version ${resolvedVersion}`;
+      document.title = `${status.product_name || "AllUse"} — Desktop Agent Workbench v${resolvedVersion}`;
       setState((s) => ({
         ...s,
         connected: true,
         productName: status.product_name || "AllUse",
-        version: status.version || "1.0.6",
+        version: resolvedVersion,
         platformBadge: status.platform_badge || "",
         config: { ...s.config, ...status.config },
         browser: status.browser ? { ...s.browser, ...status.browser } : s.browser,

@@ -4,15 +4,50 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="color-scheme" content="dark light" />
+<script>
+  (function () {
+    var m = String(window.location.pathname || '').match(/^(\/__erp_dev\/\d+)/);
+    var base = m ? m[1].replace(/\/+$/, '') : '';
+    window.__ALLUSE_BASE_PATH__ = base;
+    if (!base) return;
+    function prefix(u) {
+      if (typeof u !== 'string') return u;
+      if (u.startsWith('/') && !u.startsWith('//') && u !== base && !u.startsWith(base + '/')) {
+        return base + u;
+      }
+      return u;
+    }
+    var origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      if (typeof input === 'string') return origFetch(prefix(input), init);
+      if (typeof Request !== 'undefined' && input instanceof Request && input.url.startsWith(window.location.origin + '/')) {
+        var rel = input.url.slice(window.location.origin.length);
+        var next = prefix(rel);
+        if (next !== rel) return origFetch(new Request(window.location.origin + next, input), init);
+      }
+      return origFetch(input, init);
+    };
+    var OrigES = window.EventSource;
+    if (typeof OrigES === 'function') {
+      window.EventSource = function (url, cfg) {
+        return new OrigES(prefix(String(url)), cfg);
+      };
+      window.EventSource.prototype = OrigES.prototype;
+      window.EventSource.CONNECTING = OrigES.CONNECTING;
+      window.EventSource.OPEN = OrigES.OPEN;
+      window.EventSource.CLOSED = OrigES.CLOSED;
+    }
+  })();
+</script>
 <title>CheapAI</title>
-<link rel="icon" type="image/png" href="/assets/cheapai_logo_icon.png" />
+<link rel="icon" type="image/png" href="./assets/cheapai_logo_icon.png" />
 <style>
   @font-face {
     font-family: 'Pretendard Variable';
     font-weight: 100 900;
     font-style: normal;
     font-display: swap;
-    src: url('/assets/PretendardVariable.woff2') format('woff2');
+    src: url('./assets/PretendardVariable.woff2') format('woff2');
   }
   /* ─────────────────────────────────────────────────────────────────────────
    * Strict Monochrome Design System (ChatGPT / Codex Desktop Aesthetic)
@@ -8664,7 +8699,7 @@
       <svg class="solar-icon"><use href="#solar-sidebar"/></svg>
     </button>
     <button class="app-logo app-menu-trigger" id="app-menu-trigger" aria-haspopup="menu" aria-expanded="false" onclick="toggleAppMenu()">
-      <img src="/assets/cheapai_logo_icon.png" alt="CheapAI" style="width:18px;height:18px;border-radius:4px;object-fit:contain;vertical-align:middle;flex-shrink:0;" onerror="this.style.display='none'" />
+      <img src="./assets/cheapai_logo_icon.png" alt="CheapAI" style="width:18px;height:18px;border-radius:4px;object-fit:contain;vertical-align:middle;flex-shrink:0;" onerror="this.style.display='none'" />
       <span>CheapAI</span>
     </button>
   </div>
@@ -8785,7 +8820,7 @@
     <!-- CheapAI OAuth & Account Quick Bar -->
     <div class="settings-auth-bar">
       <div style="display:flex; align-items:flex-start; gap:9px; min-width:0; flex:1 1 220px;">
-        <img src="/assets/cheapai_logo_icon.png" alt="CheapAI" style="width:24px; height:24px; border-radius:6px; object-fit:contain; flex-shrink:0;" />
+        <img src="./assets/cheapai_logo_icon.png" alt="CheapAI" style="width:24px; height:24px; border-radius:6px; object-fit:contain; flex-shrink:0;" />
         <div style="min-width:0;">
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
             <span id="cfg-auth-status-dot" style="display:inline-block; width:7px; height:7px; border-radius:50%; background:var(--text-muted); flex-shrink:0;"></span>
@@ -9017,7 +9052,7 @@
   <div class="modal-card" style="width:480px; max-width:94vw; padding:22px;">
     <div style="display:flex; justify-content:space-between; align-items:flex-start; margin-bottom:14px;">
       <div style="display:flex; align-items:center; gap:12px;">
-        <img src="/assets/cheapai_logo_icon.png" alt="CheapAI" style="width:38px; height:38px; border-radius:10px; object-fit:contain; background:rgba(255,255,255,0.04); padding:4px; border:1px solid var(--border);" />
+        <img src="./assets/cheapai_logo_icon.png" alt="CheapAI" style="width:38px; height:38px; border-radius:10px; object-fit:contain; background:rgba(255,255,255,0.04); padding:4px; border:1px solid var(--border);" />
         <div>
           <div style="font-size:16px; font-weight:800; color:var(--text); letter-spacing:-0.01em;">CheapAI AllUse 로그인 &amp; API 설정</div>
           <div style="font-size:12px; color:var(--text-secondary); margin-top:2px;">CheapAI OAuth 웹 인증 또는 API 키를 연결하면 서버의 <code style="font-size:12px;">/models</code> 카탈로그를 즉시 동기화합니다.</div>
@@ -9171,7 +9206,7 @@
       </button>
     </div>
     <div class="app-update-ver-row">
-      <span class="app-update-ver-title" id="app-update-ver-summary">v1.0.5 → v1.0.6</span>
+      <span class="app-update-ver-title" id="app-update-ver-summary">v1.0.6 → v1.0.7</span>
       <span class="mono-badge" id="app-update-target-badge">win32-x64</span>
     </div>
     <div class="app-update-asset-meta" id="app-update-asset-meta"></div>
@@ -9192,7 +9227,7 @@
   <div class="modal-card" style="width:480px; max-width:94vw; gap:14px; padding:22px;">
     <div class="modal-hdr">
       <div class="modal-title">
-        <img src="/assets/cheapai_logo_icon.png" alt="AllUse" style="width:24px; height:24px; border-radius:6px; object-fit:contain;" />
+        <img src="./assets/cheapai_logo_icon.png" alt="AllUse" style="width:24px; height:24px; border-radius:6px; object-fit:contain;" />
         <span>초기 설정 · 테마 및 GitHub 연결</span>
       </div>
       <button type="button" class="btn ghost icon-only" onclick="finishFirstRunSetupModal(true)" title="닫기">
@@ -17602,7 +17637,7 @@ async function loadMessages(tid, opts = {}) {
     box.innerHTML = `
       <div class="chat-empty-state">
         <div style="margin-bottom: 10px; display: flex; justify-content: center;">
-          <img class="chat-empty-logo" src="/assets/cheapai_logo_icon.png" alt="CheapAI" onerror="this.style.display='none'">
+          <img class="chat-empty-logo" src="./assets/cheapai_logo_icon.png" alt="CheapAI" onerror="this.style.display='none'">
         </div>
         <div class="chat-empty-title">CheapAI</div>
         <div class="chat-empty-sub">컴퓨터 직접 조작, 우측 내장 브라우저 제어, GitHub 통합 관리, ARTEX 계획 수립 및 멀티 세션 동시 실행을 지원합니다.</div>

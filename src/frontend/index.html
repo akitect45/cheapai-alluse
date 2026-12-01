@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>AllUse — Desktop Agent Workbench v1.0.6</title>
-  <link rel="icon" type="image/png" href="/assets/cheapai_logo_icon.png">
+  <title>AllUse — Desktop Agent Workbench v1.0.7</title>
+  <link rel="icon" type="image/png" href="./assets/cheapai_logo_icon.png">
   <meta name="color-scheme" content="dark">
   <script>
     try {
@@ -13,10 +13,10 @@
       document.documentElement.dataset.skin = saved === "light" ? "light" : "obsidian";
     } catch {}
   </script>
-  <link rel="stylesheet" href="/ui/styles/tokens.css">
-  <link rel="stylesheet" href="/ui/styles/layout.css">
-  <link rel="stylesheet" href="/ui/styles/chat.css">
-  <link rel="stylesheet" href="/ui/styles/components.css">
+  <link rel="stylesheet" href="./ui/styles/tokens.css">
+  <link rel="stylesheet" href="./ui/styles/layout.css">
+  <link rel="stylesheet" href="./ui/styles/chat.css">
+  <link rel="stylesheet" href="./ui/styles/components.css">
 </head>
 <body>
   <div id="appShell" class="app-shell">
@@ -29,7 +29,7 @@
 
         <div class="brand-mark">
           <span class="brand-dot" aria-hidden="true">
-            <img src="/assets/cheapai_logo_icon.png" alt="" width="16" height="16" style="border-radius:4px;display:block">
+            <img src="./assets/cheapai_logo_icon.png" alt="" width="16" height="16" style="border-radius:4px;display:block">
           </span>
           <span>AllUse</span>
         </div>
@@ -451,7 +451,7 @@
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
           <div>
             <div style="font-weight:600;font-size:13.5px">AllUse Desktop Workbench</div>
-            <div class="mono" style="font-size:11.5px;color:var(--ink-3)">Version 1.0.6 · <a href="/legacy">클래식 워크벤치(/legacy)</a></div>
+            <div class="mono" style="font-size:11.5px;color:var(--ink-3)"><span id="settingsVersionText">Version 1.0.7</span> · <a id="legacyWorkbenchLink" href="./legacy">클래식 워크벤치(/legacy)</a></div>
           </div>
           <div style="display:flex;gap:6px">
             <button id="checkUpdateBtn" type="button" class="btn">업데이트 확인</button>
@@ -497,6 +497,6 @@
 
   <div id="toastHost" class="toast-host" aria-live="polite"></div>
 
-  <script type="module" src="/ui/js/app.js"></script>
+  <script type="module" src="./ui/js/app.js"></script>
 </body>
 </html>

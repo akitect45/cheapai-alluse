@@ -1,4 +1,4 @@
-/* AllUse v1.0.6 — Strict Monochrome Design Tokens (Obsidian Dark × Pure Light)
+/* AllUse v1.0.7 — Strict Monochrome Design Tokens (Obsidian Dark × Pure Light)
  * 100% Achromatic Palette preserved from AllUse Workbench:
  * - Obsidian Dark: #0d0d0d frame · #141414 rail · #171717 canvas · #212121 surface · #ececec text · #ffffff accent
  * - Pure Light:    #f2f2f2 frame · #f7f7f7 rail · #ffffff canvas · #f0f0f0 surface · #141414 text · #141414 accent
@@ -10,7 +10,7 @@
   font-weight: 100 900;
   font-style: normal;
   font-display: swap;
-  src: url("/assets/PretendardVariable.woff2") format("woff2-variations");
+  src: url("../../assets/PretendardVariable.woff2") format("woff2-variations");
 }
 
 :root {

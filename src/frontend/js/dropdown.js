@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — Accessible Custom Popover Dropdown Menu Component
+// AllUse v1.0.7 — Accessible Custom Popover Dropdown Menu Component
 // Implements Popover API (popover="auto"), Invoker commands (commandfor) with fallback,
 // nested focusgroup="menu nomemory" with keyboard fallback, CSS Anchor Positioning with
 // @supports viewport-aware JS fallback, and pixel-centered trigger typography.
@@ -119,6 +119,15 @@ export function createDropdown(hostEl, {
     }
   };
 
+  function restoreOverlayAfterClose() {
+    const openDialog = document.querySelector("dialog[open]");
+    if (openDialog) {
+      notifyOverlayCutout(openDialog, { fullscreen: true });
+    } else {
+      notifyOverlayCutout(null);
+    }
+  }
+
   function hideMenu() {
     try {
       if (typeof popover.hidePopover === "function" && isOpen()) {
@@ -126,11 +135,12 @@ export function createDropdown(hostEl, {
       } else {
         popover.classList.remove("is-open");
         trigger.setAttribute("aria-expanded", "false");
-        notifyOverlayCutout(null);
+        restoreOverlayAfterClose();
       }
     } catch {
       popover.classList.remove("is-open");
       trigger.setAttribute("aria-expanded", "false");
+      restoreOverlayAfterClose();
     }
   }
 
@@ -181,7 +191,7 @@ export function createDropdown(hostEl, {
 
   function onMenuClosed() {
     trigger.setAttribute("aria-expanded", "false");
-    notifyOverlayCutout(null);
+    restoreOverlayAfterClose();
   }
 
   popover.addEventListener("toggle", (e) => {

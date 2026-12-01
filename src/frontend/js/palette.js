@@ -1,7 +1,7 @@
-// AllUse v1.0.6 — Native <dialog closedby="any"> Command Palette (Ctrl+K), Settings & Onboarding Modal
+// AllUse v1.0.7 — Native <dialog closedby="any"> Command Palette (Ctrl+K), Settings & Onboarding Modal
 // Preserves CheapAI / OpenAI / Claude / GitHub OAuth, Rules individual selection, Skills inspector & Subagent defaults.
 
-import { api, notifyOverlayCutout } from "./api.js";
+import { api, BASE_PATH, notifyOverlayCutout } from "./api.js";
 import { buildEffortOptions, resolveModelEfforts, SLASH_COMMANDS } from "./composer.js";
 import { createDropdown } from "./dropdown.js";
 import { escapeHtml } from "./markdown.js";
@@ -624,28 +624,44 @@ export function initDialogs({
 
   async function connectOAuthProvider(provider) {
     try {
-      const res = await api.startOAuth(provider, true);
+      const openHostBrowser = !BASE_PATH;
+      const res = await api.startOAuth(provider, openHostBrowser);
       const label = provider === "claude" ? "Claude" : "OpenAI";
       const sessionId = res?.sessionId || "";
       const loopbackListening = res?.loopbackListening !== false;
       const manualFallbackSupported = res?.manualFallbackSupported !== false;
+      const authUrl = typeof res?.authUrl === "string" && /^https?:\/\//i.test(res.authUrl) ? res.authUrl : "";
 
-      if (manualFallbackSupported || !loopbackListening) {
-        pendingOAuth = { provider, sessionId, authUrl: res?.authUrl || "" };
+      if (manualFallbackSupported || !loopbackListening || !openHostBrowser) {
+        pendingOAuth = { provider, sessionId, authUrl };
         if (oauthManualTitle) oauthManualTitle.textContent = `${label} OAuth 수동 코드 완료`;
         if (oauthManualHint) {
-          oauthManualHint.textContent = loopbackListening
-            ? "브라우저 승인 시 자동으로 연결됩니다. 자동 연결이 안 되면 콜백 URL 또는 인증 코드를 붙여넣으세요."
-            : "로컬 콜백 포트를 열 수 없어 브라우저 승인 후 콜백 URL 또는 인증 코드를 직접 붙여넣어 주세요.";
+          const hintText = !openHostBrowser
+            ? "원격 프리뷰에서는 아래 인증 페이지에서 승인 후 콜백 URL 또는 인증 코드를 붙여넣어 주세요."
+            : loopbackListening
+              ? "브라우저 승인 시 자동으로 연결됩니다. 자동 연결이 안 되면 콜백 URL 또는 인증 코드를 붙여넣으세요."
+              : "로컬 콜백 포트를 열 수 없어 브라우저 승인 후 콜백 URL 또는 인증 코드를 직접 붙여넣어 주세요.";
+          oauthManualHint.textContent = hintText;
+          if (authUrl) {
+            const link = document.createElement("a");
+            link.href = authUrl;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = " 인증 페이지 열기 ↗";
+            link.style.marginLeft = "6px";
+            oauthManualHint.appendChild(link);
+          }
         }
         if (oauthManualCodeInput) oauthManualCodeInput.value = "";
         if (oauthManualBox) oauthManualBox.hidden = false;
       }
 
       emitToast(
-        loopbackListening
-          ? `${label} OAuth 브라우저 승인 창을 열었습니다.`
-          : `${label} OAuth 브라우저 승인 후 아래 수동 코드 입력란에 붙여넣어 주세요.`,
+        !openHostBrowser
+          ? `${label} OAuth 인증 링크를 준비했습니다. 승인 후 코드를 붙여넣어 주세요.`
+          : loopbackListening
+            ? `${label} OAuth 브라우저 승인 창을 열었습니다.`
+            : `${label} OAuth 브라우저 승인 후 아래 수동 코드 입력란에 붙여넣어 주세요.`,
         "info",
         4600,
       );

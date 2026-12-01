@@ -102,4 +102,36 @@ mod tests {
         assert!(load_ui_asset("js/../../main.rs").is_none());
         assert!(load_ui_asset("unknown.js").is_none());
     }
+
+    #[test]
+    fn frontend_assets_support_erp_reverse_proxy_base_path() {
+        let html = load_index_html();
+        assert!(html.contains("./ui/styles/tokens.css"));
+        assert!(html.contains("./ui/js/app.js"));
+        assert!(html.contains("./assets/cheapai_logo_icon.png"));
+        assert!(html.contains("./legacy"));
+        assert!(!html.contains("href=\"/ui/"));
+        assert!(!html.contains("src=\"/ui/"));
+        assert!(!html.contains("href=\"/assets/"));
+        assert!(!html.contains("src=\"/assets/"));
+
+        let (_, css_body) = load_ui_asset("styles/tokens.css").expect("tokens.css");
+        assert!(css_body.contains("../../assets/PretendardVariable.woff2"));
+        assert!(!css_body.contains("url(\"/assets/"));
+
+        let (_, api_body) = load_ui_asset("js/api.js").expect("api.js");
+        assert!(api_body.contains("export const BASE_PATH"));
+        assert!(api_body.contains("withBasePath(url)"));
+        assert!(api_body.contains("withBasePath(\"/api/events\")"));
+
+        let (_, canvas_body) = load_ui_asset("js/canvas.js").expect("canvas.js");
+        assert!(canvas_body.contains("withBasePath(active.media_url)"));
+
+        let (_, ctx_body) = load_ui_asset("js/context-menu.js").expect("context-menu.js");
+        assert!(ctx_body.contains("#rightCanvas"));
+        assert!(ctx_body.contains("restoreOverlayAfterClose"));
+
+        let (_, dd_body) = load_ui_asset("js/dropdown.js").expect("dropdown.js");
+        assert!(dd_body.contains("restoreOverlayAfterClose"));
+    }
 }

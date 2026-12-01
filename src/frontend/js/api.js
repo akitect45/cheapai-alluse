@@ -1,4 +1,22 @@
-// AllUse v1.0.6 — Loopback REST Client, Resilient SSE Stream & Native WebView2 IPC Bridge
+// AllUse v1.0.7 — Loopback REST Client, Resilient SSE Stream & Native WebView2 IPC Bridge
+
+export function detectBasePath(
+  pathname = typeof window !== "undefined" ? window.location.pathname : "",
+) {
+  const match = String(pathname || "").match(/^(\/__erp_dev\/\d+)/);
+  return match ? match[1].replace(/\/+$/, "") : "";
+}
+
+export const BASE_PATH = detectBasePath();
+
+export function withBasePath(path) {
+  const raw = String(path || "");
+  if (!raw) return BASE_PATH || "/";
+  if (/^(?:https?:|data:|blob:|mailto:|javascript:)/i.test(raw)) return raw;
+  if (BASE_PATH && (raw === BASE_PATH || raw.startsWith(`${BASE_PATH}/`))) return raw;
+  if (raw.startsWith("/")) return `${BASE_PATH}${raw}`;
+  return BASE_PATH ? `${BASE_PATH}/${raw.replace(/^\.\//, "")}` : raw;
+}
 
 export function isNativeWebView() {
   return typeof window.ipc?.postMessage === "function";
@@ -79,7 +97,7 @@ async function request(url, options = {}) {
     init.headers["Content-Type"] = "application/json";
     init.body = JSON.stringify(options.body);
   }
-  const resp = await fetch(url, init);
+  const resp = await fetch(withBasePath(url), init);
   let data = {};
   try {
     data = await resp.json();
@@ -256,7 +274,7 @@ export function connectSse({ onEvent, onStatus }) {
   function open() {
     if (closed) return;
     try {
-      es = new EventSource("/api/events");
+      es = new EventSource(withBasePath("/api/events"));
     } catch {
       scheduleReconnect();
       return;

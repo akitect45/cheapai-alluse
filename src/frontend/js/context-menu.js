@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — Concise Custom Context Menu (Antigravity-style minimal matte popover)
+// AllUse v1.0.7 — Concise Custom Context Menu (Antigravity-style minimal matte popover)
 // Follows modern-web-guidance `context-menu` & `menu`: cursor-anchored invisible anchor +
 // popover="auto" + nested focusgroup="menu nomemory" + CSS Anchor Positioning with JS fallback.
 
@@ -97,6 +97,7 @@ export function initContextMenu({
   onOpenArtifact,
   onRefreshBrowserTab,
   onCloseBrowserTab,
+  onCloseCanvas,
 } = {}) {
   // Invisible cursor anchor directly before the popover (per `context-menu` guide)
   const anchor = document.createElement("span");
@@ -129,17 +130,28 @@ export function initContextMenu({
     }
   };
 
+  function restoreOverlayAfterClose() {
+    const openDialog = document.querySelector("dialog[open]");
+    if (openDialog) {
+      notifyOverlayCutout(openDialog, { fullscreen: true });
+    } else {
+      notifyOverlayCutout(null);
+    }
+  }
+
   function closeMenu({ restoreFocus = false } = {}) {
     try {
       if (typeof popover.hidePopover === "function" && isOpen()) {
         popover.hidePopover();
       } else {
         popover.classList.remove("is-open");
-        notifyOverlayCutout(null);
+        restoreOverlayAfterClose();
       }
     } catch {
       popover.classList.remove("is-open");
+      restoreOverlayAfterClose();
     }
+    menuEl.innerHTML = "";
     if (restoreFocus && returnFocusEl && typeof returnFocusEl.focus === "function") {
       try {
         returnFocusEl.focus({ preventScroll: true });
@@ -161,7 +173,8 @@ export function initContextMenu({
       const first = getEnabledItems()[0];
       first?.focus({ preventScroll: true });
     } else {
-      notifyOverlayCutout(null);
+      menuEl.innerHTML = "";
+      restoreOverlayAfterClose();
     }
   });
 
@@ -500,6 +513,42 @@ export function initContextMenu({
           },
         },
       ];
+    }
+
+    // 8.5. Right Split Canvas (File/Media Preview, Artifact, Diff, Memory, Crew)
+    if (target.closest("#rightCanvas")) {
+      const st = getState();
+      const activePreview = (st.previewTabs || []).find((t) => t.path === st.activePreviewPath);
+      const items = [];
+      if (st.canvasTab === "preview" && activePreview) {
+        if (activePreview.content) {
+          items.push({
+            label: "파일 내용 복사",
+            action: async () => {
+              if (await copyToClipboard(activePreview.content)) {
+                emitToast("파일 내용을 복사했습니다.", "ok");
+              }
+            },
+          });
+        }
+        if (activePreview.path) {
+          items.push({
+            label: "파일 경로 복사",
+            action: async () => {
+              if (await copyToClipboard(activePreview.path)) {
+                emitToast("파일 경로를 복사했습니다.", "ok");
+              }
+            },
+          });
+        }
+      }
+      if (items.length) items.push("sep");
+      items.push({
+        label: "캔버스 닫기",
+        hint: "Ctrl+\\",
+        action: () => onCloseCanvas?.(),
+      });
+      return items;
     }
 
     // 9. Chat Canvas Empty Background

@@ -1,6 +1,6 @@
-// AllUse v1.0.6 — Contextual Right Split Canvas (Browser Lifecycle, Multi-Tab, Grouped Diffs, Artifacts, Memory/Vault, Crew)
+// AllUse v1.0.7 — Contextual Right Split Canvas (Browser Lifecycle, Multi-Tab, Grouped Diffs, Artifacts, Memory/Vault, Crew)
 
-import { api, isNativeWebView, notifyBrowserViewport, postNativeIpc } from "./api.js";
+import { api, isNativeWebView, notifyBrowserViewport, postNativeIpc, withBasePath } from "./api.js";
 import { buildArtifactSrcDoc } from "./cards.js";
 import {
   paintAllCrewPixelAvatarsNow,
@@ -1245,7 +1245,7 @@ export function initCanvas() {
       wrap.className = `preview-media-wrap${previewImageZoomActual ? " actual" : ""}`;
       const img = document.createElement("img");
       img.className = "preview-image";
-      img.src = active.media_url;
+      img.src = withBasePath(active.media_url);
       img.alt = active.name || "미리보기 이미지";
       wrap.appendChild(img);
       previewStage.appendChild(wrap);
@@ -1257,7 +1257,7 @@ export function initCanvas() {
       wrap.className = "preview-media-wrap";
       const vid = document.createElement("video");
       vid.className = "preview-video";
-      vid.src = active.media_url;
+      vid.src = withBasePath(active.media_url);
       vid.controls = true;
       vid.playsInline = true;
       vid.preload = "metadata";
