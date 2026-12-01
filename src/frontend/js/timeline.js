@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — Thinking Accordion & Antigravity-Style Unified Collapsible Work Group
+// AllUse v1.0.7 — Thinking Accordion & Antigravity-Style Unified Collapsible Work Group
 // All tool actions in a turn fold into ONE clean collapsible group;
 // edited/created file rows expose TWO distinct click targets:
 //   1. File name  -> opens clean File Preview (no diff markers, Markdown Preview|Raw)

@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — Fast XSS-Safe GFM Markdown & Unified Diff Renderer
+// AllUse v1.0.7 — Fast XSS-Safe GFM Markdown & Unified Diff Renderer
 // Uses strict text escaping + Element.prototype.setHTML() when natively available.
 
 const ALLOWED_ELEMENTS = [

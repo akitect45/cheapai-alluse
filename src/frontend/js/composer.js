@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — IME-Safe Composer, Slash & @ Popovers, Steer/Queue, Prompt Stash & 2xESC Abort
+// AllUse v1.0.7 — IME-Safe Composer, Slash & @ Popovers, Steer/Queue, Prompt Stash & 2xESC Abort
 
 import { api } from "./api.js";
 import { createDropdown } from "./dropdown.js";

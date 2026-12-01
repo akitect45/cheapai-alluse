@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — Unidirectional Reactive State Store & Monochrome Skin/Color-Scheme Manager
+// AllUse v1.0.7 — Unidirectional Reactive State Store & Monochrome Skin/Color-Scheme Manager
 
 const THEME_STORAGE_KEY = "color-scheme";
 
@@ -77,7 +77,7 @@ if (schemeMetaEl && typeof MutationObserver !== "undefined") {
 const initialState = {
   connected: false,
   productName: "AllUse",
-  version: "1.0.6",
+  version: "1.0.7",
   platformBadge: "",
   config: {
     provider_name: "cheapai",

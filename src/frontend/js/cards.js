@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — Live Plan Strip, 500ms Hold-to-Arm Approval Card, Interactive Question Card,
+// AllUse v1.0.7 — Live Plan Strip, 500ms Hold-to-Arm Approval Card, Interactive Question Card,
 // Sandboxed Artifact Preview & Post-Turn Follow-Up Chips
 
 import { escapeHtml, renderMarkdownHtml } from "./markdown.js";

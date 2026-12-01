@@ -1,4 +1,4 @@
-// AllUse v1.0.6 — 32x32 HiDPI Crew Pixel Avatar Engine (8 Distinct Action Animations)
+// AllUse v1.0.7 — 32x32 HiDPI Crew Pixel Avatar Engine (8 Distinct Action Animations)
 import { escapeHtml } from "./markdown.js";
 
 let crewPixelFrameTick = 0;
