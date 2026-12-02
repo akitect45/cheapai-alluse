@@ -136,6 +136,7 @@ const initialState = {
   activeThreadId: "thread-main",
   messagesByThread: {},
   streamingByThread: {},
+  queuedPromptsByThread: {},
   plansByThread: {},
   approvalsByThread: {},
   questionsByThread: {},
@@ -202,6 +203,7 @@ export function ensureThreadStream(threadId) {
   if (existing) return existing;
   return {
     active: false,
+    runId: 0,
     step: 0,
     startedAt: Date.now(),
     thinking: "",

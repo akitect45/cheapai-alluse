@@ -286,7 +286,7 @@ function renderChatFeed(st) {
   }
 
   const historySig = `${tid}|${st.resolvedScheme}|${stream?.active ? 1 : 0}|${usage?.context_tokens || usage?.input_tokens || 0}:${usage?.output_tokens || 0}|${messages
-    .map((m, idx) => `${m.id || idx}:${m.role}:${(m.content || "").length}:${m.tools?.length || 0}:${m.bookmarked ? 1 : 0}`)
+    .map((m, idx) => `${m.id || idx}:${m.role}:${(m.content || "").length}:${m.tools?.length || 0}:${m.bookmarked ? 1 : 0}:${isSteerMessage(m) ? 1 : 0}:${m.steer_status || ""}`)
     .join(";")}`;
 
   if (historySig !== lastHistorySig) {
@@ -300,6 +300,23 @@ function renderChatFeed(st) {
       turn.dataset.msgId = msg.id || `idx-${idx}`;
 
       if (role === "user") {
+        const steerMsg = isSteerMessage(msg);
+        if (steerMsg) {
+          turn.dataset.steer = "true";
+          const metaRow = document.createElement("div");
+          metaRow.className = "user-msg-meta";
+          const badge = document.createElement("span");
+          const status = msg.steer_status || "";
+          badge.className = `steer-msg-badge${status === "queued" ? " is-queued" : status === "applied" ? " is-applied" : ""}`;
+          badge.textContent =
+            status === "queued"
+              ? "방향 전환 · 전달 중"
+              : status === "applied"
+                ? "방향 전환 · 반영됨"
+                : "방향 전환";
+          metaRow.appendChild(badge);
+          turn.appendChild(metaRow);
+        }
         if (Array.isArray(msg.attachments) && msg.attachments.length) {
           const attRow = document.createElement("div");
           attRow.className = "user-attachments";
@@ -312,7 +329,7 @@ function renderChatFeed(st) {
           turn.appendChild(attRow);
         }
         const bubble = document.createElement("div");
-        bubble.className = "user-bubble";
+        bubble.className = `user-bubble${steerMsg ? " is-steer" : ""}`;
         bubble.textContent = msg.content || "";
         turn.appendChild(bubble);
 
@@ -571,6 +588,127 @@ function tryParseJson(raw, fallback = null) {
   }
 }
 
+function isSteerMessage(msg) {
+  if (!msg || typeof msg !== "object") return false;
+  if (msg.is_steer || msg.steer || msg.tool_name === "user_steer") return true;
+  const meta = tryParseJson(msg.meta_json, null);
+  return Boolean(meta?.steer);
+}
+
+function normalizeUserMessage(msg) {
+  const meta = tryParseJson(msg?.meta_json, {}) || {};
+  const steer = isSteerMessage(msg);
+  return {
+    ...msg,
+    role: "user",
+    is_steer: steer,
+    steer_id: msg?.steer_id || meta.steer_id || "",
+  };
+}
+
+function upsertThreadMessage(tid, rawMsg) {
+  if (!tid || !rawMsg) return;
+  const incoming = rawMsg.role === "user" ? normalizeUserMessage(rawMsg) : rawMsg;
+  setState((s) => {
+    const existing = [...(s.messagesByThread[tid] || [])];
+    const incomingText = String(incoming.content || "").trim();
+    const incomingSteer = isSteerMessage(incoming);
+
+    let matchIdx = -1;
+    if (incoming.id) {
+      matchIdx = existing.findIndex((m) => m.id && m.id === incoming.id);
+    }
+    if (matchIdx === -1 && incoming.steer_id) {
+      matchIdx = existing.findIndex((m) => m.steer_id && m.steer_id === incoming.steer_id);
+    }
+    if (matchIdx === -1 && incoming.role === "user") {
+      matchIdx = existing.findIndex(
+        (m) =>
+          m.role === "user" &&
+          String(m.id || "").startsWith("local-") &&
+          String(m.content || "").trim() === incomingText &&
+          isSteerMessage(m) === incomingSteer,
+      );
+    }
+
+    if (matchIdx !== -1) {
+      const prev = existing[matchIdx];
+      existing[matchIdx] = {
+        ...prev,
+        ...incoming,
+        is_steer: isSteerMessage(prev) || incomingSteer,
+        steer_id: incoming.steer_id || prev.steer_id || "",
+        steer_status: incoming.steer_status || prev.steer_status || "",
+      };
+    } else {
+      existing.push(incoming);
+    }
+
+    return {
+      ...s,
+      messagesByThread: {
+        ...s.messagesByThread,
+        [tid]: existing,
+      },
+    };
+  });
+}
+
+function replaceOptimisticMessage(tid, tempId, persistedMsg) {
+  if (!tid || !persistedMsg) return;
+  const incoming = persistedMsg.role === "user" ? normalizeUserMessage(persistedMsg) : persistedMsg;
+  setState((s) => {
+    const cur = [...(s.messagesByThread[tid] || [])];
+    const existingPersistedIdx = incoming.id
+      ? cur.findIndex((m) => m.id === incoming.id)
+      : -1;
+    const tempIdx = tempId ? cur.findIndex((m) => m.id === tempId) : -1;
+
+    if (existingPersistedIdx !== -1 && tempIdx !== -1 && existingPersistedIdx !== tempIdx) {
+      const prevTemp = cur[tempIdx];
+      cur[existingPersistedIdx] = {
+        ...prevTemp,
+        ...cur[existingPersistedIdx],
+        ...incoming,
+        steer_status: cur[existingPersistedIdx].steer_status || incoming.steer_status || prevTemp.steer_status || "",
+      };
+      cur.splice(tempIdx, 1);
+    } else if (tempIdx !== -1) {
+      const prevTemp = cur[tempIdx];
+      cur[tempIdx] = {
+        ...prevTemp,
+        ...incoming,
+        steer_status: incoming.steer_status || prevTemp.steer_status || "",
+      };
+    } else if (existingPersistedIdx !== -1) {
+      cur[existingPersistedIdx] = {
+        ...cur[existingPersistedIdx],
+        ...incoming,
+      };
+    } else {
+      cur.push(incoming);
+    }
+    return {
+      ...s,
+      messagesByThread: {
+        ...s.messagesByThread,
+        [tid]: cur,
+      },
+    };
+  });
+}
+
+function removeThreadMessage(tid, msgId) {
+  if (!tid || !msgId) return;
+  setState((s) => ({
+    ...s,
+    messagesByThread: {
+      ...s.messagesByThread,
+      [tid]: (s.messagesByThread[tid] || []).filter((m) => m.id !== msgId),
+    },
+  }));
+}
+
 /**
  * Normalizes both flat SQLite ChatMessage rows (role === "tool" with tool_name/tool_args/content)
  * and pre-grouped assistant messages (msg.tools) into clean renderable turns.
@@ -616,7 +754,7 @@ function normalizePersistedMessages(rawMessages = []) {
         });
         pendingTools = [];
       }
-      out.push(m);
+      out.push(normalizeUserMessage(m));
       continue;
     }
 
@@ -670,30 +808,59 @@ async function loadThreadMessages(threadId) {
   const rawMsgs = Array.isArray(msgRes?.messages) ? msgRes.messages : [];
   const msgs = normalizePersistedMessages(rawMsgs);
   const hydratedDiffs = extractDiffsFromMessages(msgs);
+  const queuedPrompts = Array.isArray(msgRes?.queued_prompts)
+    ? msgRes.queued_prompts
+    : Array.isArray(msgRes?.live_stream?.queued_prompts)
+      ? msgRes.live_stream.queued_prompts
+      : [];
+  const liveStream = msgRes?.live_stream;
 
-  setState((s) => ({
-    ...s,
-    messagesByThread: { ...s.messagesByThread, [threadId]: msgs },
-    diffsByThread: { ...s.diffsByThread, [threadId]: hydratedDiffs },
-    plansByThread: planRes?.plan
-      ? { ...s.plansByThread, [threadId]: planRes.plan }
-      : { ...s.plansByThread, [threadId]: null },
-    artifactsByThread: {
-      ...s.artifactsByThread,
-      [threadId]: Array.isArray(artRes?.artifacts) ? artRes.artifacts : [],
-    },
-    approvalsByThread: {
-      ...s.approvalsByThread,
-      [threadId]: Array.isArray(apRes?.approvals) ? apRes.approvals : [],
-    },
-    questionsByThread: {
-      ...s.questionsByThread,
-      [threadId]: Array.isArray(qRes?.questions) ? qRes.questions : [],
-    },
-    contextStatsByThread: msgRes?.context_stats
-      ? { ...s.contextStatsByThread, [threadId]: msgRes.context_stats }
-      : s.contextStatsByThread,
-  }));
+  setState((s) => {
+    const prevStream = s.streamingByThread[threadId];
+    const nextStreamingByThread = liveStream?.running
+      ? {
+          ...s.streamingByThread,
+          [threadId]: {
+            active: true,
+            runId: Number(liveStream.run_id || prevStream?.runId || 0),
+            step: Number(liveStream.step || prevStream?.step || 1),
+            startedAt: prevStream?.startedAt || (Number(liveStream.started_at || 0) * 1000) || Date.now(),
+            thinking: liveStream.thinking_buffer || prevStream?.thinking || "",
+            thinkingOpen: prevStream?.thinkingOpen ?? true,
+            thinkingDone: Boolean(liveStream.text_buffer || prevStream?.thinkingDone),
+            thinkingElapsedMs: prevStream?.thinkingElapsedMs || 0,
+            text: liveStream.text_buffer || prevStream?.text || "",
+            tools: prevStream?.tools || [],
+          },
+        }
+      : s.streamingByThread;
+
+    return {
+      ...s,
+      messagesByThread: { ...s.messagesByThread, [threadId]: msgs },
+      queuedPromptsByThread: { ...s.queuedPromptsByThread, [threadId]: queuedPrompts },
+      streamingByThread: nextStreamingByThread,
+      diffsByThread: { ...s.diffsByThread, [threadId]: hydratedDiffs },
+      plansByThread: planRes?.plan
+        ? { ...s.plansByThread, [threadId]: planRes.plan }
+        : { ...s.plansByThread, [threadId]: null },
+      artifactsByThread: {
+        ...s.artifactsByThread,
+        [threadId]: Array.isArray(artRes?.artifacts) ? artRes.artifacts : [],
+      },
+      approvalsByThread: {
+        ...s.approvalsByThread,
+        [threadId]: Array.isArray(apRes?.approvals) ? apRes.approvals : [],
+      },
+      questionsByThread: {
+        ...s.questionsByThread,
+        [threadId]: Array.isArray(qRes?.questions) ? qRes.questions : [],
+      },
+      contextStatsByThread: msgRes?.context_stats
+        ? { ...s.contextStatsByThread, [threadId]: msgRes.context_stats }
+        : s.contextStatsByThread,
+    };
+  });
   renderChatFeed(getState());
   scrollToBottom(true);
 }
@@ -727,9 +894,15 @@ async function sendUserPrompt(rawPrompt) {
   const tid = st.activeThreadId || "thread-main";
   if (!prompt && !st.attachments.length) return;
 
+  // Never wipe an active streaming turn if sendUserPrompt is somehow invoked mid-stream
+  if (st.streamingByThread[tid]?.active) {
+    return handleQueueNext(prompt);
+  }
+
   const attachments = [...st.attachments];
+  const optimisticId = `local-u-${Date.now()}`;
   const optimisticMsg = {
-    id: `local-u-${Date.now()}`,
+    id: optimisticId,
     thread_id: tid,
     role: "user",
     content: prompt,
@@ -744,15 +917,13 @@ async function sendUserPrompt(rawPrompt) {
       ...s.browserSplitDismissedByThread,
       [tid]: false,
     },
-    messagesByThread: {
-      ...s.messagesByThread,
-      [tid]: [...(s.messagesByThread[tid] || []), optimisticMsg],
-    },
     followupsByThread: { ...s.followupsByThread, [tid]: [] },
   }));
+  upsertThreadMessage(tid, optimisticMsg);
 
-  updateThreadStream(tid, () => ({
+  updateThreadStream(tid, (prev) => ({
     active: true,
+    runId: prev?.runId || 0,
     step: 1,
     startedAt: Date.now(),
     thinking: "",
@@ -764,10 +935,11 @@ async function sendUserPrompt(rawPrompt) {
   }));
 
   userPinnedToBottom = true;
+  renderChatFeed(getState());
   scrollToBottom(true);
 
   try {
-    await api.sendChat({
+    const res = await api.sendChat({
       thread_id: tid,
       prompt,
       mode: st.mode || "auto",
@@ -776,6 +948,28 @@ async function sendUserPrompt(rawPrompt) {
       effort: st.config.effort,
       attachments,
     });
+    if (res?.queued) {
+      removeThreadMessage(tid, optimisticId);
+      setState((s) => ({
+        ...s,
+        queuedPromptsByThread: {
+          ...s.queuedPromptsByThread,
+          [tid]: Array.isArray(res.queued_prompts)
+            ? res.queued_prompts
+            : s.queuedPromptsByThread[tid] || [],
+        },
+      }));
+      renderChatFeed(getState());
+      emitToast("다음 턴으로 예약했습니다.", "ok");
+      return;
+    }
+    if (res?.run_id) {
+      updateThreadStream(tid, (prev) => ({
+        ...prev,
+        active: true,
+        runId: Math.max(Number(prev?.runId || 0), Number(res.run_id)),
+      }));
+    }
   } catch (err) {
     updateThreadStream(tid, (prev) => ({
       ...prev,
@@ -786,14 +980,250 @@ async function sendUserPrompt(rawPrompt) {
   }
 }
 
-async function handleLiveSteer(text) {
-  const tid = getState().activeThreadId;
-  if (!text) return;
+async function handleQueueNext(rawPrompt) {
+  const prompt = String(rawPrompt || "").trim();
+  const st = getState();
+  const tid = st.activeThreadId || "thread-main";
+  if (!prompt && !st.attachments.length) return;
+
+  if (!st.streamingByThread[tid]?.active) {
+    return sendUserPrompt(prompt);
+  }
+
+  const attachments = [...st.attachments];
+  setState({ attachments: [] });
+
   try {
-    await api.steerChat(tid, text);
-    emitToast("실행 중인 에이전트에 방향 전환 지시를 주입했습니다.", "ok");
+    const res = await api.sendChat({
+      thread_id: tid,
+      prompt,
+      mode: st.mode || "auto",
+      permission_mode: st.config.permission_mode || "auto",
+      model: st.config.model || st.config.models?.[0]?.id || "",
+      effort: st.config.effort,
+      attachments,
+    });
+    if (res?.queued) {
+      const nextQueue = Array.isArray(res.queued_prompts)
+        ? res.queued_prompts
+        : [
+            ...(getState().queuedPromptsByThread[tid] || []),
+            {
+              queue_id: res.queue_id || `q-local-${Date.now()}`,
+              thread_id: tid,
+              prompt,
+              attachments,
+              queued_at: Math.floor(Date.now() / 1000),
+            },
+          ];
+      setState((s) => ({
+        ...s,
+        queuedPromptsByThread: { ...s.queuedPromptsByThread, [tid]: nextQueue },
+      }));
+      emitToast(
+        nextQueue.length > 1
+          ? `다음 턴으로 예약했습니다 (대기 ${nextQueue.length}건).`
+          : "다음 턴으로 예약했습니다.",
+        "ok",
+      );
+      return;
+    }
+
+    // Edge case: active turn finished right before the request landed, so backend started it immediately
+    const optimisticMsg = {
+      id: `local-u-${Date.now()}`,
+      thread_id: tid,
+      role: "user",
+      content: prompt,
+      attachments,
+      created_at: Math.floor(Date.now() / 1000),
+    };
+    upsertThreadMessage(tid, optimisticMsg);
+    updateThreadStream(tid, (prev) => ({
+      active: true,
+      runId: Math.max(Number(prev?.runId || 0), Number(res?.run_id || 0)),
+      step: 1,
+      startedAt: Date.now(),
+      thinking: "",
+      thinkingOpen: true,
+      thinkingDone: false,
+      thinkingElapsedMs: 0,
+      text: "",
+      tools: [],
+    }));
+    userPinnedToBottom = true;
+    renderChatFeed(getState());
+    scrollToBottom(true);
   } catch (err) {
+    setState({ attachments });
+    emitToast(`다음 턴 예약 실패: ${err.message}`, "err");
+  }
+}
+
+async function handleLiveSteer(text) {
+  const prompt = String(text || "").trim();
+  const tid = getState().activeThreadId || "thread-main";
+  if (!prompt) return;
+
+  const optimisticId = `local-steer-${Date.now()}`;
+  const optimisticMsg = {
+    id: optimisticId,
+    thread_id: tid,
+    role: "user",
+    content: prompt,
+    tool_name: "user_steer",
+    is_steer: true,
+    steer_status: "queued",
+    created_at: Math.floor(Date.now() / 1000),
+  };
+
+  upsertThreadMessage(tid, optimisticMsg);
+  userPinnedToBottom = true;
+  renderChatFeed(getState());
+  scrollToBottom(true);
+
+  try {
+    const res = await api.steerChat(tid, prompt);
+    if (res?.message?.id) {
+      replaceOptimisticMessage(tid, optimisticId, {
+        ...res.message,
+        is_steer: true,
+        steer_id: res?.steer?.id || "",
+        steer_status: "queued",
+      });
+      renderChatFeed(getState());
+    }
+    emitToast("실행 중인 에이전트에 방향 전환 지시를 전달했습니다.", "ok");
+  } catch (err) {
+    removeThreadMessage(tid, optimisticId);
+    renderChatFeed(getState());
     emitToast(`방향 전환 실패: ${err.message}`, "err");
+  }
+}
+
+async function handleInterruptAndSend(rawPrompt, { queueId = "", attachmentsOverride = null } = {}) {
+  const prompt = String(rawPrompt || "").trim();
+  const st = getState();
+  const tid = st.activeThreadId || "thread-main";
+  const attachments = Array.isArray(attachmentsOverride)
+    ? [...attachmentsOverride]
+    : [...st.attachments];
+  if (!prompt && !attachments.length && !queueId) return;
+
+  const optimisticId = `local-u-${Date.now()}`;
+  const optimisticMsg = {
+    id: optimisticId,
+    thread_id: tid,
+    role: "user",
+    content: prompt,
+    attachments,
+    created_at: Math.floor(Date.now() / 1000),
+  };
+
+  setState((s) => ({
+    ...s,
+    attachments: attachmentsOverride ? s.attachments : [],
+    browserSplitDismissedByThread: {
+      ...s.browserSplitDismissedByThread,
+      [tid]: false,
+    },
+    followupsByThread: { ...s.followupsByThread, [tid]: [] },
+    queuedPromptsByThread: queueId
+      ? {
+          ...s.queuedPromptsByThread,
+          [tid]: (s.queuedPromptsByThread[tid] || []).filter((q) => q.queue_id !== queueId),
+        }
+      : s.queuedPromptsByThread,
+  }));
+  upsertThreadMessage(tid, optimisticMsg);
+
+  // Atomically swap local live stream to a fresh turn (prevents stale deltas from rendering while request is in flight)
+  const prevRunId = Number(st.streamingByThread[tid]?.runId || 0);
+  updateThreadStream(tid, () => ({
+    active: true,
+    runId: prevRunId + 1,
+    step: 1,
+    startedAt: Date.now(),
+    thinking: "",
+    thinkingOpen: true,
+    thinkingDone: false,
+    thinkingElapsedMs: 0,
+    text: "",
+    tools: [],
+  }));
+
+  userPinnedToBottom = true;
+  renderChatFeed(getState());
+  scrollToBottom(true);
+
+  try {
+    const res = await api.interruptSendChat({
+      thread_id: tid,
+      prompt,
+      ...(queueId ? { queue_id: queueId } : {}),
+      mode: st.mode || "auto",
+      permission_mode: st.config.permission_mode || "auto",
+      model: st.config.model || st.config.models?.[0]?.id || "",
+      effort: st.config.effort,
+      attachments,
+    });
+    if (res?.run_id) {
+      updateThreadStream(tid, (prev) => ({
+        ...prev,
+        active: true,
+        runId: Math.max(Number(prev?.runId || 0), Number(res.run_id)),
+      }));
+    }
+    if (Array.isArray(res?.queued_prompts)) {
+      setState((s) => ({
+        ...s,
+        queuedPromptsByThread: {
+          ...s.queuedPromptsByThread,
+          [tid]: res.queued_prompts,
+        },
+      }));
+    }
+    emitToast(
+      queueId ? "예약된 메시지를 즉시 실행합니다." : "현재 작업을 중단하고 새 메시지를 바로 실행합니다.",
+      "ok",
+    );
+  } catch (err) {
+    removeThreadMessage(tid, optimisticId);
+    updateThreadStream(tid, (prev) => ({
+      ...prev,
+      active: false,
+    }));
+    renderChatFeed(getState());
+    emitToast(`중단 후 바로 보내기 실패: ${err.message}`, "err");
+  }
+}
+
+async function handlePromoteQueuedPrompt(item) {
+  if (!item) return;
+  await handleInterruptAndSend(item.prompt || item.content || "", {
+    queueId: item.queue_id || "",
+    attachmentsOverride: Array.isArray(item.attachments) ? item.attachments : [],
+  });
+}
+
+async function handleCancelQueuedPrompt(item) {
+  if (!item?.queue_id) return;
+  const tid = getState().activeThreadId || "thread-main";
+  try {
+    const res = await api.cancelQueuedPrompt(tid, item.queue_id);
+    const nextQueue = Array.isArray(res?.queued_prompts)
+      ? res.queued_prompts
+      : (getState().queuedPromptsByThread[tid] || []).filter((q) => q.queue_id !== item.queue_id);
+    setState((s) => ({
+      ...s,
+      queuedPromptsByThread: {
+        ...s.queuedPromptsByThread,
+        [tid]: nextQueue,
+      },
+    }));
+    emitToast("예약된 메시지를 취소했습니다.", "info");
+  } catch (err) {
+    emitToast(`예약 취소 실패: ${err.message}`, "err");
   }
 }
 
@@ -802,6 +1232,10 @@ async function handleStopTurn() {
   try {
     await api.stopChat(tid);
     updateThreadStream(tid, (prev) => ({ ...prev, active: false }));
+    setState((s) => ({
+      ...s,
+      queuedPromptsByThread: { ...s.queuedPromptsByThread, [tid]: [] },
+    }));
     emitToast("에이전트 실행을 중단했습니다.", "info");
   } catch {}
 }
@@ -840,6 +1274,7 @@ async function handleSlashAction(cmd) {
     setState((s) => ({
       ...s,
       messagesByThread: { ...s.messagesByThread, [tid]: [] },
+      queuedPromptsByThread: { ...s.queuedPromptsByThread, [tid]: [] },
       plansByThread: { ...s.plansByThread, [tid]: null },
       approvalsByThread: { ...s.approvalsByThread, [tid]: [] },
       questionsByThread: { ...s.questionsByThread, [tid]: [] },
@@ -933,6 +1368,11 @@ function handleSseEvent(ev) {
     return;
   }
 
+  const curStream = getState().streamingByThread[tid];
+  const evRunId = Number(ev.run_id || 0);
+  const isStaleRun =
+    evRunId > 0 && Number(curStream?.runId || 0) > 0 && evRunId < Number(curStream.runId);
+
   if (type === "browser_update") {
     // Respect AllUse background-browser no-autoopen policy (cbab2c7/33501b5):
     // update browser state cleanly without forcibly popping open a closed canvas.
@@ -940,10 +1380,185 @@ function handleSseEvent(ev) {
     return;
   }
 
+  if (type === "user_message") {
+    if (ev.queue_id && curStream?.active && (curStream.text || curStream.tools?.length)) {
+      const priorAssistant = {
+        id: `asst-preq-${Date.now()}`,
+        thread_id: tid,
+        role: "assistant",
+        content: curStream.text || "",
+        thinking: curStream.thinking || "",
+        tools: curStream.tools || [],
+        usage: getState().usageByThread[tid] || null,
+        created_at: Math.floor(Date.now() / 1000),
+      };
+      upsertThreadMessage(tid, priorAssistant);
+      updateThreadStream(tid, (prev) => ({
+        ...prev,
+        active: true,
+        thinking: "",
+        thinkingOpen: true,
+        thinkingDone: false,
+        thinkingElapsedMs: 0,
+        text: "",
+        tools: [],
+      }));
+    }
+    const normalized = normalizeUserMessage(ev);
+    if (normalized.is_steer && !normalized.steer_status) {
+      normalized.steer_status = "queued";
+    }
+    upsertThreadMessage(tid, normalized);
+    if (ev.queue_id) {
+      setState((s) => ({
+        ...s,
+        queuedPromptsByThread: {
+          ...s.queuedPromptsByThread,
+          [tid]: (s.queuedPromptsByThread[tid] || []).filter((q) => q.queue_id !== ev.queue_id),
+        },
+      }));
+    }
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "steer_queued") {
+    const steerId = ev.id || ev.steer_id || "";
+    const msgText = String(ev.message || "").trim();
+    if (steerId || msgText) {
+      setState((s) => {
+        const list = s.messagesByThread[tid] || [];
+        let changed = false;
+        const nextList = list.map((m) => {
+          if (
+            m.role === "user" &&
+            isSteerMessage(m) &&
+            ((steerId && m.steer_id === steerId) || (!m.steer_id && msgText && String(m.content || "").trim() === msgText))
+          ) {
+            changed = true;
+            return { ...m, steer_id: steerId || m.steer_id || "", steer_status: m.steer_status || "queued" };
+          }
+          return m;
+        });
+        if (!changed) return s;
+        return { ...s, messagesByThread: { ...s.messagesByThread, [tid]: nextList } };
+      });
+      scheduleFeedRender();
+    }
+    return;
+  }
+
+  if (type === "steer_applied") {
+    const appliedIds = new Set(Array.isArray(ev.steer_ids) ? ev.steer_ids : []);
+    const appliedTexts = new Set(
+      Array.isArray(ev.messages) ? ev.messages.map((x) => String(x || "").trim()) : [],
+    );
+    setState((s) => {
+      const list = s.messagesByThread[tid] || [];
+      let changed = false;
+      const nextList = list.map((m) => {
+        if (m.role !== "user" || !isSteerMessage(m)) return m;
+        const matchesId = appliedIds.size > 0 && m.steer_id && appliedIds.has(m.steer_id);
+        const matchesText = appliedTexts.size > 0 && appliedTexts.has(String(m.content || "").trim());
+        if (matchesId || matchesText || m.steer_status === "queued") {
+          changed = true;
+          return { ...m, steer_status: "applied" };
+        }
+        return m;
+      });
+      if (!changed) return s;
+      return { ...s, messagesByThread: { ...s.messagesByThread, [tid]: nextList } };
+    });
+    scheduleFeedRender();
+    return;
+  }
+
+  if (type === "queue_updated") {
+    const nextQueue = Array.isArray(ev.queued_prompts) ? ev.queued_prompts : [];
+    setState((s) => ({
+      ...s,
+      queuedPromptsByThread: { ...s.queuedPromptsByThread, [tid]: nextQueue },
+    }));
+    return;
+  }
+
+  if (type === "user_message_queued") {
+    const nextQueue = Array.isArray(ev.queued_prompts)
+      ? ev.queued_prompts
+      : [
+          ...(getState().queuedPromptsByThread[tid] || []).filter((q) => q.queue_id !== ev.queue_id),
+          {
+            queue_id: ev.queue_id || `q-${Date.now()}`,
+            thread_id: tid,
+            prompt: ev.content || ev.prompt || "",
+            attachments: Array.isArray(ev.attachments) ? ev.attachments : [],
+            queued_at: ev.queued_at || Math.floor(Date.now() / 1000),
+          },
+        ];
+    setState((s) => ({
+      ...s,
+      queuedPromptsByThread: { ...s.queuedPromptsByThread, [tid]: nextQueue },
+    }));
+    return;
+  }
+
+  if (type === "user_message_dequeued") {
+    setState((s) => ({
+      ...s,
+      queuedPromptsByThread: {
+        ...s.queuedPromptsByThread,
+        [tid]: (s.queuedPromptsByThread[tid] || []).filter((q) => q.queue_id !== ev.queue_id),
+      },
+    }));
+    return;
+  }
+
+  if (type === "user_queue_cleared") {
+    setState((s) => ({
+      ...s,
+      queuedPromptsByThread: { ...s.queuedPromptsByThread, [tid]: [] },
+    }));
+    return;
+  }
+
+  if (type === "thread_run_state") {
+    if (isStaleRun) return;
+    if (ev.running) {
+      updateThreadStream(tid, (prev) => ({
+        ...prev,
+        active: true,
+        runId: evRunId > 0 ? Math.max(Number(prev?.runId || 0), evRunId) : prev?.runId || 0,
+        step: Number(ev.step || prev?.step || 1),
+      }));
+      scheduleFeedRender();
+    } else if (evRunId === 0 || evRunId >= Number(curStream?.runId || 0)) {
+      updateThreadStream(tid, (prev) => ({
+        ...prev,
+        active: false,
+      }));
+      scheduleFeedRender();
+    }
+    return;
+  }
+
+  if (type === "emergency_stop") {
+    const stoppedRunId = Number(ev.stopped_run_id || ev.run_id || 0);
+    if (stoppedRunId > 0 && Number(curStream?.runId || 0) > 0 && stoppedRunId < Number(curStream.runId)) {
+      return;
+    }
+    if (!ev.thread_id || ev.thread_id === tid) {
+      updateThreadStream(tid, (prev) => ({ ...prev, active: false }));
+      scheduleFeedRender();
+    }
+    return;
+  }
+
   if (type === "thinking_delta") {
+    if (isStaleRun) return;
     updateThreadStream(tid, (prev) => ({
       ...prev,
       active: true,
+      runId: evRunId > 0 ? Math.max(Number(prev?.runId || 0), evRunId) : prev?.runId || 0,
       thinking: prev.thinking + (ev.delta || ""),
       thinkingElapsedMs: Date.now() - (prev.startedAt || Date.now()),
     }));
@@ -952,9 +1567,11 @@ function handleSseEvent(ev) {
   }
 
   if (type === "text_delta") {
+    if (isStaleRun) return;
     updateThreadStream(tid, (prev) => ({
       ...prev,
       active: true,
+      runId: evRunId > 0 ? Math.max(Number(prev?.runId || 0), evRunId) : prev?.runId || 0,
       thinkingDone: true,
       thinkingOpen: false,
       text: prev.text + (ev.delta || ""),
@@ -964,6 +1581,7 @@ function handleSseEvent(ev) {
   }
 
   if (type === "tool_start") {
+    if (isStaleRun) return;
     const toolName = ev.name || ev.tool_name || "tool";
     const call = {
       id: ev.tool_call_id || `tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -985,6 +1603,7 @@ function handleSseEvent(ev) {
   }
 
   if (type === "tool_done") {
+    if (isStaleRun) return;
     const name = ev.name || ev.tool_name || "";
     const result = ev.result ?? ev.output ?? null;
     const ok = ev.ok !== false && result?.ok !== false;
@@ -1186,6 +1805,7 @@ function handleSseEvent(ev) {
   }
 
   if (type === "turn_done" || type === "turn_error") {
+    if (isStaleRun) return;
     const stream = ensureThreadStream(tid);
     const finalText = ev.content || ev.final_text || stream.text || (ev.error ? `오류: ${ev.error}` : "");
     const finalizedMsg = {
@@ -1214,6 +1834,7 @@ function handleSseEvent(ev) {
         ...s.streamingByThread,
         [tid]: {
           active: false,
+          runId: Math.max(Number(stream.runId || 0), evRunId),
           step: 0,
           startedAt: 0,
           thinking: "",
@@ -1241,6 +1862,10 @@ const dialogsApi = initDialogs({
 const composerApi = initComposer({
   onSend: sendUserPrompt,
   onSteer: handleLiveSteer,
+  onInterruptSend: handleInterruptAndSend,
+  onQueueNext: handleQueueNext,
+  onPromoteQueued: handlePromoteQueuedPrompt,
+  onCancelQueued: handleCancelQueuedPrompt,
   onStop: handleStopTurn,
   onSlashAction: handleSlashAction,
   onOpenSettings: () => dialogsApi.openSettings(),

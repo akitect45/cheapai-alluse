@@ -187,6 +187,41 @@
   align-items: flex-end;
 }
 
+.user-msg-meta {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+}
+
+.steer-msg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 20px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--ink-1);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  line-height: 1.2;
+}
+
+.steer-msg-badge.is-queued {
+  border-style: dashed;
+  color: var(--ink-2);
+}
+
+.steer-msg-badge.is-applied {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--ink-1);
+}
+
 .user-bubble {
   max-width: min(82%, 620px);
   padding: 11px 16px;
@@ -200,6 +235,10 @@
   word-break: keep-all;
   overflow-wrap: break-word;
   user-select: text;
+}
+
+.user-bubble.is-steer {
+  border-color: var(--accent-border);
 }
 
 .user-attachments {

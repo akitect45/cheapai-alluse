@@ -205,8 +205,15 @@ export const api = {
   searchMessages: (q) => request(`/api/search?q=${encodeURIComponent(q)}`),
 
   sendChat: (body) => request("/api/chat", { method: "POST", body }),
+  interruptSendChat: (body) =>
+    request("/api/chat/interrupt-send", { method: "POST", body }),
   steerChat: (threadId, message) =>
     request("/api/chat/steer", { method: "POST", body: { thread_id: threadId, message } }),
+  cancelQueuedPrompt: (threadId, queueId = "") =>
+    request("/api/chat/queue/cancel", {
+      method: "POST",
+      body: queueId ? { thread_id: threadId, queue_id: queueId } : { thread_id: threadId },
+    }),
   stopChat: (threadId) =>
     request("/api/stop", { method: "POST", body: { thread_id: threadId } }),
 

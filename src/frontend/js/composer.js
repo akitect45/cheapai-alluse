@@ -166,6 +166,10 @@ const MENTION_ITEMS = [
 export function initComposer({
   onSend,
   onSteer,
+  onInterruptSend,
+  onQueueNext,
+  onPromoteQueued,
+  onCancelQueued,
   onStop,
   onSlashAction,
   onOpenSettings,
@@ -181,7 +185,9 @@ export function initComposer({
   const modeSelectHost = document.getElementById("modeSelectHost");
   const steerBanner = document.getElementById("steerBanner");
   const steerNowBtn = document.getElementById("steerNowBtn");
+  const interruptSendBtn = document.getElementById("interruptSendBtn");
   const queueNextBtn = document.getElementById("queueNextBtn");
+  const queueBar = document.getElementById("queueBar");
   const stashBar = document.getElementById("stashBar");
   const escHint = document.getElementById("escAbortHint");
   const ctxMeterBtn = document.getElementById("ctxMeter");
@@ -201,6 +207,7 @@ export function initComposer({
   let escTimer = null;
   let lastStashVal = null;
   let lastAttSig = "";
+  let lastQueueSig = "";
   let lastModelsRef = null;
   let lastModelId = "";
   let lastEffortSig = "";
@@ -250,6 +257,7 @@ export function initComposer({
         textarea.value = "";
         closePopover();
         resizeTextareaFallback();
+        syncUI(getState());
         if (item.cmd === "/settings") {
           onOpenSettings?.();
         } else {
@@ -263,6 +271,7 @@ export function initComposer({
     }
     closePopover();
     resizeTextareaFallback();
+    syncUI(getState());
     textarea.focus();
   }
 
@@ -293,18 +302,50 @@ export function initComposer({
     return Boolean(st.streamingByThread[st.activeThreadId]?.active);
   }
 
-  async function submitPrompt({ forceQueue = false, forceSteer = false } = {}) {
+  function hasDraftText() {
+    return Boolean((textarea?.value || "").trim());
+  }
+
+  function hasComposerInput(st = getState()) {
+    return hasDraftText() || Boolean(st.attachments?.length);
+  }
+
+  async function submitPrompt({
+    forceQueue = false,
+    forceSteer = false,
+    forceInterruptSend = false,
+    fromBanner = false,
+  } = {}) {
     const raw = (textarea?.value || "").trim();
     const st = getState();
-    if (!raw && !st.attachments.length) return;
+    if (!raw && !st.attachments.length) {
+      if (fromBanner) {
+        textarea?.focus();
+        emitToast("먼저 보낼 메시지를 입력해 주세요.", "info", 2400);
+      }
+      return;
+    }
+    if (forceSteer && !raw) {
+      if (fromBanner) {
+        textarea?.focus();
+        emitToast("바로 보내기는 텍스트 메시지를 입력해 주세요.", "info", 2400);
+      }
+      return;
+    }
 
     if (raw === "/settings") {
       textarea.value = "";
+      closePopover();
+      resizeTextareaFallback();
+      syncUI(getState());
       onOpenSettings?.();
       return;
     }
     if (["/browser", "/clear", "/yolo", "/auto", "/plan"].includes(raw)) {
       textarea.value = "";
+      closePopover();
+      resizeTextareaFallback();
+      syncUI(getState());
       onSlashAction?.(raw);
       return;
     }
@@ -313,14 +354,27 @@ export function initComposer({
     textarea.value = "";
     closePopover();
     resizeTextareaFallback();
+    syncUI(getState());
 
+    if (streaming && forceInterruptSend) {
+      await onInterruptSend?.(raw);
+      return;
+    }
+    if (streaming && forceQueue) {
+      await (onQueueNext ? onQueueNext(raw) : onSend?.(raw));
+      return;
+    }
     if (streaming && forceSteer) {
       await onSteer?.(raw);
       return;
     }
-    if (streaming && !forceQueue) {
-      // Default mid-turn Enter = live steer for fluid Claude/Antigravity ergonomics
-      await onSteer?.(raw);
+    if (streaming) {
+      // Default mid-turn Enter = live steer when text is present; attachments-only queues cleanly
+      if (raw) {
+        await onSteer?.(raw);
+      } else {
+        await (onQueueNext ? onQueueNext(raw) : onSend?.(raw));
+      }
       return;
     }
     await onSend?.(raw);
@@ -334,6 +388,7 @@ export function initComposer({
         textarea.value = prev;
         setState({ stashedPrompt: "" });
         resizeTextareaFallback();
+        syncUI(getState());
         emitToast("임시 저장한 프롬프트를 복원했습니다.", "ok");
       }
       return;
@@ -341,6 +396,7 @@ export function initComposer({
     setState({ stashedPrompt: val });
     textarea.value = "";
     resizeTextareaFallback();
+    syncUI(getState());
     emitToast("프롬프트를 임시 보관했습니다 (Ctrl+S로 복원).", "ok");
   }
 
@@ -367,11 +423,13 @@ export function initComposer({
   });
   textarea?.addEventListener("compositionend", () => {
     isComposing = false;
+    syncUI(getState());
   });
 
   textarea?.addEventListener("input", () => {
     resizeTextareaFallback();
     updatePopoverFromInput();
+    syncUI(getState());
   });
 
   textarea?.addEventListener("keydown", (e) => {
@@ -424,15 +482,16 @@ export function initComposer({
   });
 
   sendBtn?.addEventListener("click", () => {
-    if (isActiveThreadStreaming() && !(textarea?.value || "").trim()) {
+    if (isActiveThreadStreaming() && !hasComposerInput()) {
       onStop?.();
     } else {
       submitPrompt();
     }
   });
 
-  steerNowBtn?.addEventListener("click", () => submitPrompt({ forceSteer: true }));
-  queueNextBtn?.addEventListener("click", () => submitPrompt({ forceQueue: true }));
+  steerNowBtn?.addEventListener("click", () => submitPrompt({ forceSteer: true, fromBanner: true }));
+  interruptSendBtn?.addEventListener("click", () => submitPrompt({ forceInterruptSend: true, fromBanner: true }));
+  queueNextBtn?.addEventListener("click", () => submitPrompt({ forceQueue: true, fromBanner: true }));
 
   attachBtn?.addEventListener("click", () => attInput?.click());
   attInput?.addEventListener("change", async () => {
@@ -532,23 +591,95 @@ export function initComposer({
 
   function syncUI(st) {
     const streaming = Boolean(st.streamingByThread[st.activeThreadId]?.active);
+    const hasDraft = hasComposerInput(st);
 
     if (steerBanner) {
       steerBanner.hidden = !streaming;
+      steerBanner.dataset.hasDraft = hasDraft ? "true" : "false";
     }
 
     if (sendBtn) {
-      const hasDraft = Boolean((textarea?.value || "").trim());
       if (streaming && !hasDraft) {
         sendBtn.classList.add("stop");
         sendBtn.title = "실행 중단 (ESC 2회)";
         sendBtn.setAttribute("aria-label", "실행 중단");
-        sendBtn.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 16 16"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none"/></svg>`;
+        sendBtn.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none"/></svg>`;
       } else {
         sendBtn.classList.remove("stop");
-        sendBtn.title = streaming ? "방향 전환 전송" : "전송 (Enter)";
-        sendBtn.setAttribute("aria-label", "전송");
-        sendBtn.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 16 16"><path d="M8 12.5V3.5M4 7.5L8 3.5l4 4"/></svg>`;
+        sendBtn.title = streaming ? "바로 보내기 (Enter)" : "전송 (Enter)";
+        sendBtn.setAttribute("aria-label", streaming ? "바로 보내기" : "전송");
+        sendBtn.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 12.5V3.5M4 7.5L8 3.5l4 4"/></svg>`;
+      }
+    }
+
+    const queuedList = Array.isArray(st.queuedPromptsByThread?.[st.activeThreadId])
+      ? st.queuedPromptsByThread[st.activeThreadId]
+      : [];
+    const queueSig = `${st.activeThreadId}|${queuedList
+      .map((q) => `${q.queue_id || ""}:${(q.prompt || q.content || "").length}:${q.attachments?.length || 0}`)
+      .join(";")}`;
+    if (queueBar && queueSig !== lastQueueSig) {
+      lastQueueSig = queueSig;
+      if (!queuedList.length) {
+        queueBar.hidden = true;
+        queueBar.innerHTML = "";
+      } else {
+        queueBar.hidden = false;
+        queueBar.innerHTML = "";
+
+        const head = document.createElement("div");
+        head.className = "queue-bar-head";
+        const headLabel = document.createElement("span");
+        headLabel.textContent = `다음 턴 예약 대기열 (${queuedList.length}건)`;
+        head.appendChild(headLabel);
+        queueBar.appendChild(head);
+
+        const listEl = document.createElement("div");
+        listEl.className = "queue-bar-list";
+        queuedList.forEach((item, idx) => {
+          const row = document.createElement("div");
+          row.className = "queue-item";
+          if (item.queue_id) row.dataset.queueId = item.queue_id;
+
+          const main = document.createElement("div");
+          main.className = "queue-item-main";
+
+          const tag = document.createElement("span");
+          tag.className = "queue-item-tag";
+          tag.textContent = queuedList.length > 1 ? `예약 #${idx + 1}` : "예약됨";
+
+          const textEl = document.createElement("span");
+          textEl.className = "queue-item-text";
+          const rawText = String(item.prompt || item.content || "").trim();
+          const attCount = Array.isArray(item.attachments) ? item.attachments.length : 0;
+          const displayText = rawText || (attCount ? `첨부파일 ${attCount}개` : "(빈 메시지)");
+          textEl.textContent = attCount && rawText ? `${displayText} (첨부 ${attCount})` : displayText;
+          textEl.title = rawText || displayText;
+
+          main.append(tag, textEl);
+
+          const actions = document.createElement("span");
+          actions.className = "queue-item-actions";
+
+          const runNowBtn = document.createElement("button");
+          runNowBtn.type = "button";
+          runNowBtn.className = "btn btn-primary btn-compact";
+          runNowBtn.textContent = "바로 실행";
+          runNowBtn.dataset.queuePromote = item.queue_id || "";
+          runNowBtn.addEventListener("click", () => onPromoteQueued?.(item));
+
+          const cancelBtn = document.createElement("button");
+          cancelBtn.type = "button";
+          cancelBtn.className = "btn btn-ghost btn-compact";
+          cancelBtn.textContent = "취소";
+          cancelBtn.dataset.queueCancel = item.queue_id || "";
+          cancelBtn.addEventListener("click", () => onCancelQueued?.(item));
+
+          actions.append(runNowBtn, cancelBtn);
+          row.append(main, actions);
+          listEl.appendChild(row);
+        });
+        queueBar.appendChild(listEl);
       }
     }
 
@@ -566,6 +697,7 @@ export function initComposer({
           textarea.value = st.stashedPrompt;
           setState({ stashedPrompt: "" });
           resizeTextareaFallback();
+          syncUI(getState());
           textarea.focus();
         });
         stashBar.appendChild(chip);
@@ -714,6 +846,7 @@ export function initComposer({
       if (!textarea) return;
       textarea.value = text;
       resizeTextareaFallback();
+      syncUI(getState());
       textarea.focus();
     },
     stashCurrentDraft,
