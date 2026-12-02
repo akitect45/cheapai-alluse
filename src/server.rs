@@ -889,6 +889,14 @@ async fn apply_app_update(body: &Value) -> Result<Value> {
         .unwrap_or("")
         .trim()
         .to_string();
+    let req_ver = body
+        .get("version")
+        .or_else(|| body.get("latest_version"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
 
     let (download_url, expected_sha, asset_name, latest_version) = if req_url.is_empty() {
         let info = fetch_update_manifest_info().await?;
@@ -930,7 +938,7 @@ async fn apply_app_update(body: &Value) -> Result<Value> {
                 .to_string(),
         )
     } else {
-        (req_url, req_sha, req_name, String::new())
+        (req_url, req_sha, req_name, req_ver)
     };
 
     anyhow::ensure!(
@@ -2184,7 +2192,24 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
         })),
-        ("GET", "/api/app/check-update") => fetch_update_manifest_info().await,
+        ("GET", "/api/app/check-update") => {
+            let silent = q
+                .get("silent")
+                .or_else(|| q.get("background"))
+                .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+            match fetch_update_manifest_info().await {
+                Ok(val) => Ok(val),
+                Err(err) if silent => Ok(json!({
+                    "ok": false,
+                    "offline": true,
+                    "update_available": false,
+                    "current_version": env!("CARGO_PKG_VERSION").trim_start_matches(['v', 'V']),
+                    "latest_version": env!("CARGO_PKG_VERSION").trim_start_matches(['v', 'V']),
+                    "error": err.to_string(),
+                })),
+                Err(err) => Err(err),
+            }
+        }
         ("POST", "/api/app/apply-update") => apply_app_update(&body).await,
         ("GET", "/api/app/usage-dashboard") => {
             let cfg = get_config();
@@ -8084,6 +8109,30 @@ mod http_security_tests {
         assert!(std::path::Path::new(downloaded_path).is_file());
         let _ = std::fs::remove_file(downloaded_path);
 
+        // Explicit download_url + matching sha256 + file_name + version must verify SHA-256 and preserve sanitized file_name
+        let explicit_res = route_api(
+            "POST",
+            "/api/app/apply-update",
+            "",
+            json!({
+                "download_url": download_url,
+                "sha256": payload_sha,
+                "file_name": "../AllUse-Setup-9.9.9-explicit.exe",
+                "version": "9.9.9",
+                "dry_run": true
+            }),
+        )
+        .await
+        .expect("POST /api/app/apply-update explicit sha256 + file_name");
+        assert_eq!(explicit_res["ok"], true);
+        assert_eq!(explicit_res["sha256_verified"], true);
+        assert_eq!(explicit_res["latest_version"], "9.9.9");
+        assert_eq!(explicit_res["file_name"], "AllUse-Setup-9.9.9-explicit.exe");
+        let explicit_path = explicit_res["downloaded_path"].as_str().unwrap();
+        assert!(explicit_path.ends_with("AllUse-Setup-9.9.9-explicit.exe"));
+        assert!(std::path::Path::new(explicit_path).is_file());
+        let _ = std::fs::remove_file(explicit_path);
+
         // SHA-256 mismatch must fail cleanly
         let bad_sha = route_api(
             "POST",
@@ -8092,14 +8141,28 @@ mod http_security_tests {
             json!({
                 "download_url": download_url,
                 "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                "file_name": "AllUse-Setup-9.9.9-bad.exe",
                 "dry_run": true
             }),
         )
         .await;
         assert!(bad_sha.is_err());
 
+        // Silent background check when upstream is unreachable must return HTTP-200 JSON (offline=true, update_available=false)
+        unsafe {
+            std::env::set_var("ALLUSE_UPDATE_MANIFEST_URL", "http://127.0.0.1:1/unreachable.json");
+            std::env::set_var("ALLUSE_UPDATE_GITHUB_API_URL", "http://127.0.0.1:1/unreachable-api");
+        }
+        let silent_offline = route_api("GET", "/api/app/check-update", "silent=1", json!({}))
+            .await
+            .expect("silent check-update should not error when offline");
+        assert_eq!(silent_offline["ok"], false);
+        assert_eq!(silent_offline["offline"], true);
+        assert_eq!(silent_offline["update_available"], false);
+
         unsafe {
             std::env::remove_var("ALLUSE_UPDATE_MANIFEST_URL");
+            std::env::remove_var("ALLUSE_UPDATE_GITHUB_API_URL");
             std::env::remove_var("ALLUSE_ALLOW_TEST_UPDATE_ORIGIN");
         }
         srv.abort();
