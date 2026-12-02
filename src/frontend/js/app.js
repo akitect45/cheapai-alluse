@@ -18,6 +18,7 @@ import {
   ensureThreadStream,
   getActiveThread,
   getState,
+  saveStoredThreadId,
   setState,
   subscribe,
   updateThreadStream,
@@ -566,7 +567,8 @@ function renderChatFeed(st) {
 
 // ── Thread & Chat Actions ───────────────────────────────────────────────────
 async function reloadThreads(preferredId) {
-  const res = await api.listThreads(preferredId || getState().activeThreadId).catch(() => ({}));
+  const requestedId = preferredId || getState().activeThreadId || "";
+  const res = await api.listThreads(requestedId).catch(() => ({}));
   const threads = Array.isArray(res?.threads) ? res.threads : [];
   const activeId =
     preferredId ||
@@ -574,6 +576,7 @@ async function reloadThreads(preferredId) {
     threads[0]?.id ||
     getState().activeThreadId ||
     "thread-main";
+  saveStoredThreadId(activeId);
   setState({ threads, activeThreadId: activeId });
   return activeId;
 }
@@ -868,6 +871,7 @@ async function loadThreadMessages(threadId) {
 async function selectThread(threadId) {
   if (!threadId) return;
   planExpanded = false;
+  saveStoredThreadId(threadId);
   setState({ activeThreadId: threadId });
   if (window.innerWidth <= 780) {
     setState({ sidebarCollapsed: true });

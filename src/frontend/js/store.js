@@ -1,6 +1,23 @@
 // AllUse v1.0.7 — Unidirectional Reactive State Store & Monochrome Skin/Color-Scheme Manager
 
 const THEME_STORAGE_KEY = "color-scheme";
+const ACTIVE_THREAD_STORAGE_KEY = "alluse.activeThreadId";
+
+function readStoredThreadId() {
+  try {
+    return String(localStorage.getItem(ACTIVE_THREAD_STORAGE_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+export function saveStoredThreadId(threadId) {
+  try {
+    const clean = String(threadId || "").trim();
+    if (clean) localStorage.setItem(ACTIVE_THREAD_STORAGE_KEY, clean);
+    else localStorage.removeItem(ACTIVE_THREAD_STORAGE_KEY);
+  } catch {}
+}
 
 function readStoredScheme() {
   try {
@@ -133,7 +150,7 @@ const initialState = {
   activePreviewPath: "",
   threads: [],
   threadFilter: "",
-  activeThreadId: "thread-main",
+  activeThreadId: readStoredThreadId(),
   messagesByThread: {},
   streamingByThread: {},
   queuedPromptsByThread: {},
