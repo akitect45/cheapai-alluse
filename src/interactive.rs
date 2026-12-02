@@ -605,11 +605,81 @@ pub fn drain_thread_steers(thread_id: &str) -> Vec<SteerDirective> {
             json!({
                 "thread_id": thread_id,
                 "count": drained.len(),
+                "steer_ids": drained.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
                 "messages": drained.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
             }),
         );
     }
     drained
+}
+
+pub fn clear_thread_steers(thread_id: &str) -> usize {
+    STEER_MAILBOX
+        .lock()
+        .ok()
+        .and_then(|mut g| g.remove(thread_id).map(|v| v.len()))
+        .unwrap_or(0)
+}
+
+pub fn cancel_pending_interactions_for_thread(thread_id: &str) {
+    let clean = thread_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let removed_approvals: Vec<PendingApprovalEntry> = PENDING_APPROVALS
+        .lock()
+        .map(|mut g| {
+            let ids: Vec<String> = g
+                .iter()
+                .filter(|(_, e)| e.view.thread_id == clean)
+                .map(|(k, _)| k.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| g.remove(&id)).collect()
+        })
+        .unwrap_or_default();
+    for entry in removed_approvals {
+        let view = entry.view;
+        let _ = entry.tx.send(ApprovalDecision::Deny);
+        emit_event(
+            "approval_resolved",
+            json!({
+                "approval_id": view.approval_id,
+                "thread_id": view.thread_id,
+                "tool_name": view.tool_name,
+                "decision": "deny",
+                "interrupted": true,
+            }),
+        );
+    }
+
+    let removed_questions: Vec<PendingQuestionEntry> = PENDING_QUESTIONS
+        .lock()
+        .map(|mut g| {
+            let ids: Vec<String> = g
+                .iter()
+                .filter(|(_, e)| e.view.thread_id == clean)
+                .map(|(k, _)| k.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| g.remove(&id)).collect()
+        })
+        .unwrap_or_default();
+    for entry in removed_questions {
+        let view = entry.view;
+        let ans = QuestionAnswer {
+            dismissed: true,
+            ..Default::default()
+        };
+        let _ = entry.tx.send(ans.clone());
+        emit_event(
+            "question_resolved",
+            json!({
+                "question_id": view.question_id,
+                "thread_id": view.thread_id,
+                "answer": ans,
+                "interrupted": true,
+            }),
+        );
+    }
 }
 
 #[cfg(test)]

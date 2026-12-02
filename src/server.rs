@@ -1403,7 +1403,10 @@ fn parse_http_head(
     let req_path = parts[1].split('?').next().unwrap_or(parts[1]);
     let body_limit = if req_path == "/api/media" || req_path.starts_with("/api/media/") {
         MAX_MEDIA_HTTP_BODY
-    } else if req_path == "/api/chat" || req_path.starts_with("/api/chat/attachments") {
+    } else if req_path == "/api/chat"
+        || req_path == "/api/chat/interrupt-send"
+        || req_path.starts_with("/api/chat/attachments")
+    {
         MAX_CHAT_HTTP_BODY
     } else {
         MAX_HTTP_BODY
@@ -3241,6 +3244,70 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
             }
         }
 
+        ("POST", "/api/chat/interrupt-send") => {
+            let tid = non_empty_thread_id(
+                body.get("thread_id")
+                    .or_else(|| body.get("id"))
+                    .and_then(|v| v.as_str()),
+            )
+            .to_string();
+            let prompt = body
+                .get("prompt")
+                .or_else(|| body.get("message"))
+                .or_else(|| body.get("text"))
+                .or_else(|| body.get("content"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let queue_id = body
+                .get("queue_id")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let attachments: Vec<Value> = body
+                .get("attachments")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if prompt.trim().is_empty() && attachments.is_empty() && queue_id.is_none() {
+                anyhow::bail!("prompt or queue_id must not be empty");
+            }
+            let mode = body
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .unwrap_or("auto")
+                .to_string();
+            let mut cfg = get_config();
+            if let Some(m) = body.get("model").and_then(|v| v.as_str()) {
+                let trimmed = m.trim();
+                if !trimmed.is_empty() {
+                    cfg.model =
+                        crate::config::normalize_model_id(trimmed, &cfg.provider_name).to_string();
+                }
+            }
+            if let Some(e) = body.get("effort").and_then(|v| v.as_str()) {
+                if !e.trim().is_empty() {
+                    cfg.effort = crate::config::normalize_reasoning_effort(e).to_string();
+                }
+            }
+            if let Some(pm) = body.get("permission_mode").and_then(|v| v.as_str()) {
+                if !pm.trim().is_empty() {
+                    cfg.permission_mode = crate::config::normalize_permission_mode(pm);
+                }
+            }
+            if mode.eq_ignore_ascii_case("crew") && !crate::crew::is_crew_worker_thread(&tid) {
+                let _ = crate::crew::set_crew_mode_enabled(&tid, true);
+            }
+            Ok(crate::agent::interrupt_and_spawn_chat_turn_with_attachments(
+                tid,
+                prompt,
+                mode,
+                cfg,
+                attachments,
+                queue_id,
+            ))
+        }
+
         ("POST", "/api/chat/steer") => {
             let tid = non_empty_thread_id(
                 body.get("thread_id")
@@ -3256,8 +3323,36 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
             if message.is_empty() {
                 anyhow::bail!("steer message must not be empty");
             }
+            let is_active = crate::agent::is_thread_running(tid);
             let dir = crate::interactive::push_thread_steer(tid, message);
-            Ok(json!({ "ok": true, "steer": dir }))
+            let steer_meta = json!({
+                "steer": true,
+                "steer_id": dir.id,
+            })
+            .to_string();
+            let saved_msg = crate::db::append_message(
+                tid,
+                "user",
+                message,
+                "",
+                "user_steer",
+                "",
+                "",
+                &steer_meta,
+            )?;
+            let mut msg_val = serde_json::to_value(&saved_msg)?;
+            if let Some(obj) = msg_val.as_object_mut() {
+                obj.insert("steer".to_string(), json!(true));
+                obj.insert("steer_id".to_string(), json!(dir.id));
+            }
+            emit_event("user_message", msg_val);
+            emit_event("threads_updated", json!({ "thread_id": tid }));
+            Ok(json!({
+                "ok": true,
+                "active": is_active,
+                "steer": dir,
+                "message": saved_msg,
+            }))
         }
 
         ("GET", "/api/approvals") => {
@@ -3445,18 +3540,30 @@ async fn route_api(method: &str, path: &str, query_str: &str, body: Value) -> Re
                 .map(str::trim)
                 .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "*" | "all"))
             {
+                let stopped_run_id = crate::agent::get_active_thread_run_id(tid).unwrap_or(0);
                 crate::crew::mark_thread_cancel_forensics(tid, "ui_stop", "User clicked thread stop button");
                 let stopped_ids = crate::agent::interrupt_thread_subtree(tid);
                 emit_event(
                     "emergency_stop",
-                    json!({ "source": "ui_button", "thread_id": tid, "stopped_ids": stopped_ids }),
+                    json!({
+                        "source": "ui_button",
+                        "thread_id": tid,
+                        "stopped_ids": stopped_ids,
+                        "stopped_run_id": stopped_run_id,
+                    }),
                 );
+                Ok(json!({
+                    "ok": true,
+                    "stopped": true,
+                    "stopped_ids": stopped_ids,
+                    "stopped_run_id": stopped_run_id,
+                }))
             } else {
                 crate::crew::mark_all_active_cancel_forensics("ui_stop", "User clicked global stop button");
                 crate::agent::interrupt_all_active_threads();
                 emit_event("emergency_stop", json!({ "source": "ui_button" }));
+                Ok(json!({ "ok": true, "stopped": true }))
             }
-            Ok(json!({ "ok": true, "stopped": true }))
         }
 
         // ─────────────────────────────────────────────────────────────────────
@@ -8257,5 +8364,123 @@ mod http_security_tests {
         assert!(blocked.starts_with("HTTP/1.1 404"));
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn steer_route_persists_to_db_without_duplication_and_queue_interrupt_send_roundtrip() {
+        let thread = crate::db::create_thread("Steer Persist Test", "auto", "gpt-6-astra", "high")
+            .expect("create_thread");
+        let tid = thread.id.clone();
+
+        let s1 = route_api(
+            "POST",
+            "/api/chat/steer",
+            "",
+            json!({ "thread_id": tid, "message": "Switch to unit tests" }),
+        )
+        .await
+        .expect("POST /api/chat/steer first");
+        assert_eq!(s1["ok"], true);
+        assert_eq!(s1["message"]["role"], "user");
+        assert_eq!(s1["message"]["tool_name"], "user_steer");
+        assert_eq!(s1["message"]["content"], "Switch to unit tests");
+        let meta1: Value = serde_json::from_str(s1["message"]["meta_json"].as_str().unwrap_or("{}")).unwrap();
+        assert_eq!(meta1["steer"], true);
+
+        // Identical immediate retry must deduplicate in SQLite without creating duplicate rows
+        let s1_dup = route_api(
+            "POST",
+            "/api/chat/steer",
+            "",
+            json!({ "thread_id": tid, "message": "Switch to unit tests" }),
+        )
+        .await
+        .expect("POST /api/chat/steer dup");
+        assert_eq!(s1_dup["message"]["id"], s1["message"]["id"]);
+
+        let s2 = route_api(
+            "POST",
+            "/api/chat/steer",
+            "",
+            json!({ "thread_id": tid, "message": "Also verify mobile layout" }),
+        )
+        .await
+        .expect("POST /api/chat/steer second");
+        assert_ne!(s2["message"]["id"], s1["message"]["id"]);
+
+        // Reloading messages from SQLite returns both persisted steer messages in order without duplication
+        let listed = route_api("GET", "/api/messages", &format!("thread_id={tid}"), json!({}))
+            .await
+            .expect("GET /api/messages");
+        let msgs = listed["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["content"], "Switch to unit tests");
+        assert_eq!(msgs[0]["tool_name"], "user_steer");
+        assert_eq!(msgs[1]["content"], "Also verify mobile layout");
+        assert_eq!(msgs[1]["tool_name"], "user_steer");
+
+        // Claim a deterministic active run to test queueing, cancellation, and atomic interrupt-send promotion
+        let active_run_id = crate::agent::test_claim_active_stream_for_route_test(&tid);
+        assert!(active_run_id > 0);
+
+        let q_a = route_api(
+            "POST",
+            "/api/chat",
+            "",
+            json!({ "thread_id": tid, "prompt": "취소할 예약 메시지", "mode": "auto" }),
+        )
+        .await
+        .expect("queue prompt A");
+        assert_eq!(q_a["queued"], true);
+        let q_a_id = q_a["queue_id"].as_str().unwrap().to_string();
+        assert_eq!(q_a["queued_prompts"].as_array().unwrap().len(), 1);
+
+        let q_b = route_api(
+            "POST",
+            "/api/chat",
+            "",
+            json!({ "thread_id": tid, "prompt": "/compact", "mode": "auto" }),
+        )
+        .await
+        .expect("queue prompt B");
+        assert_eq!(q_b["queued"], true);
+        let q_b_id = q_b["queue_id"].as_str().unwrap().to_string();
+        assert_eq!(q_b["queued_prompts"].as_array().unwrap().len(), 2);
+
+        // GET /api/messages must expose active queued_prompts for UI hydration across reloads
+        let listed_q = route_api("GET", "/api/messages", &format!("thread_id={tid}"), json!({}))
+            .await
+            .expect("GET /api/messages with queue");
+        assert_eq!(listed_q["queued_prompts"].as_array().unwrap().len(), 2);
+
+        let cancel_res = route_api(
+            "POST",
+            "/api/chat/queue/cancel",
+            "",
+            json!({ "thread_id": tid, "queue_id": q_a_id }),
+        )
+        .await
+        .expect("cancel prompt A");
+        assert_eq!(cancel_res["ok"], true);
+        assert_eq!(cancel_res["queued_prompts"].as_array().unwrap().len(), 1);
+
+        let promo_res = route_api(
+            "POST",
+            "/api/chat/interrupt-send",
+            "",
+            json!({ "thread_id": tid, "queue_id": q_b_id, "mode": "auto" }),
+        )
+        .await
+        .expect("promote prompt B via interrupt-send");
+        assert_eq!(promo_res["ok"], true);
+        assert_eq!(promo_res["started"], true);
+        assert_eq!(promo_res["queued"], false);
+        assert_eq!(promo_res["interrupted_run_id"], active_run_id);
+        assert_eq!(promo_res["promoted_queue_id"], q_b_id);
+        assert!(promo_res["run_id"].as_u64().unwrap_or(0) > active_run_id);
+        assert_eq!(promo_res["queued_prompts"].as_array().unwrap().len(), 0);
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = crate::db::delete_thread(&tid);
     }
 }

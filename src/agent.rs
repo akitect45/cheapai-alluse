@@ -113,6 +113,44 @@ pub fn get_queued_thread_prompts(thread_id: &str) -> Vec<QueuedUserPrompt> {
         .unwrap_or_default()
 }
 
+fn emit_queue_updated(thread_id: &str) {
+    let clean_tid = thread_id.trim();
+    if clean_tid.is_empty() {
+        return;
+    }
+    let queued_prompts = get_queued_thread_prompts(clean_tid);
+    emit_event(
+        "queue_updated",
+        json!({
+            "thread_id": clean_tid,
+            "queued_count": queued_prompts.len(),
+            "queued_prompts": queued_prompts,
+        }),
+    );
+}
+
+fn take_queued_thread_prompt_by_id(thread_id: &str, queue_id: &str) -> Option<QueuedUserPrompt> {
+    let clean_tid = thread_id.trim();
+    let clean_qid = queue_id.trim();
+    if clean_tid.is_empty() || clean_qid.is_empty() {
+        return None;
+    }
+    let taken = {
+        let mut map = QUEUED_THREAD_PROMPTS.lock().unwrap();
+        let q = map.get_mut(clean_tid)?;
+        let pos = q.iter().position(|item| item.queue_id == clean_qid)?;
+        let item = q.remove(pos);
+        if q.is_empty() {
+            map.remove(clean_tid);
+        }
+        item
+    };
+    if taken.is_some() {
+        emit_queue_updated(clean_tid);
+    }
+    taken
+}
+
 pub fn cancel_queued_thread_prompt(thread_id: &str, queue_id: &str) -> bool {
     let clean_tid = thread_id.trim();
     let clean_qid = queue_id.trim();
@@ -143,6 +181,7 @@ pub fn cancel_queued_thread_prompt(thread_id: &str, queue_id: &str) -> bool {
                 "queued_count": remaining,
             }),
         );
+        emit_queue_updated(clean_tid);
     }
     removed
 }
@@ -164,6 +203,7 @@ pub fn clear_queued_thread_prompts(thread_id: &str) -> usize {
                 "cleared_count": removed_count,
             }),
         );
+        emit_queue_updated(clean_tid);
     }
     removed_count
 }
@@ -173,10 +213,16 @@ fn pop_next_queued_thread_prompt(thread_id: &str) -> Option<QueuedUserPrompt> {
     if clean_tid.is_empty() {
         return None;
     }
-    let mut map = QUEUED_THREAD_PROMPTS.lock().unwrap();
-    let item = map.get_mut(clean_tid).and_then(|q| q.pop_front());
-    if map.get(clean_tid).map(|q| q.is_empty()).unwrap_or(false) {
-        map.remove(clean_tid);
+    let item = {
+        let mut map = QUEUED_THREAD_PROMPTS.lock().unwrap();
+        let popped = map.get_mut(clean_tid).and_then(|q| q.pop_front());
+        if map.get(clean_tid).map(|q| q.is_empty()).unwrap_or(false) {
+            map.remove(clean_tid);
+        }
+        popped
+    };
+    if item.is_some() {
+        emit_queue_updated(clean_tid);
     }
     item
 }
@@ -377,8 +423,15 @@ pub fn interrupt_thread_subtree(thread_id: &str) -> Vec<String> {
         crate::cua::set_agent_turn_active_count(map.len());
         removed
     };
+    {
+        let mut pending = PENDING_BACKGROUND_SPAWNS.lock().unwrap();
+        for tid in &ids {
+            pending.remove(tid);
+        }
+    }
     for tid in &ids {
         clear_queued_thread_prompts(tid);
+        let _ = crate::interactive::clear_thread_steers(tid);
     }
     for (tid, run_id) in removed_streams {
         let _ = crate::db::update_thread_agent_status(&tid, "interrupted");
@@ -408,6 +461,12 @@ pub fn interrupt_all_active_threads() {
         crate::cua::set_agent_turn_active_count(0);
         entries
     };
+    {
+        PENDING_BACKGROUND_SPAWNS.lock().unwrap().clear();
+    }
+    for (tid, _) in &drained_streams {
+        let _ = crate::interactive::clear_thread_steers(tid);
+    }
     let cleared_queue_tids: Vec<String> = {
         let mut qmap = QUEUED_THREAD_PROMPTS.lock().unwrap();
         qmap.drain().map(|(tid, _)| tid).collect()
@@ -475,14 +534,96 @@ pub fn is_thread_interrupted(thread_id: &str) -> bool {
     !clean.is_empty() && THREAD_INTERRUPTS.lock().unwrap().contains(clean)
 }
 
-static PENDING_BACKGROUND_SPAWNS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+pub fn get_active_thread_run_id(thread_id: &str) -> Option<u64> {
+    let clean = thread_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    ACTIVE_THREAD_STREAMS
+        .lock()
+        .unwrap()
+        .get(clean)
+        .map(|st| st.run_id)
+}
+
+#[cfg(test)]
+pub(crate) fn test_claim_active_stream_for_route_test(thread_id: &str) -> u64 {
+    start_thread_stream(thread_id)
+}
+
+pub fn is_thread_running(thread_id: &str) -> bool {
+    let clean = thread_id.trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let active_now = ACTIVE_THREAD_STREAMS.lock().unwrap().contains_key(clean);
+    let pending_now = PENDING_BACKGROUND_SPAWNS.lock().unwrap().contains_key(clean);
+    active_now || pending_now
+}
+
+fn is_run_still_current(thread_id: &str, run_id: u64) -> bool {
+    ACTIVE_THREAD_STREAMS
+        .lock()
+        .unwrap()
+        .get(thread_id)
+        .map(|st| st.run_id == run_id)
+        .unwrap_or(false)
+}
+
+fn is_thread_superseded_by_newer_run(thread_id: &str, run_id: u64) -> bool {
+    ACTIVE_THREAD_STREAMS
+        .lock()
+        .unwrap()
+        .get(thread_id)
+        .map(|st| st.run_id != run_id)
+        .unwrap_or(false)
+}
+
+static INTERRUPTED_RUN_IDS: LazyLock<Mutex<std::collections::HashSet<u64>>> =
     LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
 
-struct PendingSpawnGuard(String);
+fn mark_run_id_interrupted(run_id: u64) {
+    if run_id == 0 {
+        return;
+    }
+    let mut set = INTERRUPTED_RUN_IDS.lock().unwrap();
+    if set.len() >= 1024 {
+        set.clear();
+    }
+    set.insert(run_id);
+}
+
+fn is_run_id_interrupted(run_id: u64) -> bool {
+    run_id != 0 && INTERRUPTED_RUN_IDS.lock().unwrap().contains(&run_id)
+}
+
+fn clear_run_id_interrupted(run_id: u64) {
+    if run_id != 0
+        && let Ok(mut set) = INTERRUPTED_RUN_IDS.lock()
+    {
+        set.remove(&run_id);
+    }
+}
+
+fn is_turn_interrupted(thread_id: &str, run_id: u64) -> bool {
+    is_interrupted()
+        || is_thread_interrupted(thread_id)
+        || is_run_id_interrupted(run_id)
+        || !is_run_still_current(thread_id, run_id)
+}
+
+static NEXT_SPAWN_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+static PENDING_BACKGROUND_SPAWNS: LazyLock<Mutex<std::collections::HashMap<String, u64>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+struct PendingSpawnGuard(String, u64);
 impl Drop for PendingSpawnGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = PENDING_BACKGROUND_SPAWNS.lock() {
-            set.remove(&self.0);
+        if let Ok(mut map) = PENDING_BACKGROUND_SPAWNS.lock()
+            && map.get(&self.0) == Some(&self.1)
+        {
+            map.remove(&self.0);
         }
     }
 }
@@ -544,18 +685,19 @@ pub fn enqueue_or_spawn_chat_turn_with_attachments(
         });
     }
 
-    let should_enqueue = {
+    let spawn_token = {
         let active_now = ACTIVE_THREAD_STREAMS.lock().unwrap().contains_key(&clean_id);
         let mut pending = PENDING_BACKGROUND_SPAWNS.lock().unwrap();
-        if active_now || pending.contains(&clean_id) {
-            true
+        if active_now || pending.contains_key(&clean_id) {
+            None
         } else {
-            pending.insert(clean_id.clone());
-            false
+            let tok = NEXT_SPAWN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            pending.insert(clean_id.clone(), tok);
+            Some(tok)
         }
     };
 
-    if should_enqueue {
+    if spawn_token.is_none() {
         let q_seq = NEXT_PROMPT_QUEUE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let now = now_unix_secs();
         let queue_id = format!("q-{now}-{q_seq}");
@@ -591,6 +733,7 @@ pub fn enqueue_or_spawn_chat_turn_with_attachments(
             q.push_back(item);
             q.len()
         };
+        let queued_prompts = get_queued_thread_prompts(&clean_id);
         emit_event(
             "user_message_queued",
             json!({
@@ -601,14 +744,17 @@ pub fn enqueue_or_spawn_chat_turn_with_attachments(
                 "attachments": attachments,
                 "queued_at": now,
                 "queued_count": queued_count,
+                "queued_prompts": queued_prompts,
             }),
         );
+        emit_queue_updated(&clean_id);
         return json!({
             "ok": true,
             "started": true,
             "queued": true,
             "queue_id": queue_id,
             "queued_count": queued_count,
+            "queued_prompts": queued_prompts,
             "thread_id": clean_id,
         });
     }
@@ -617,9 +763,10 @@ pub fn enqueue_or_spawn_chat_turn_with_attachments(
     // Pre-claim `ACTIVE_THREAD_STREAMS` synchronously before `tokio::spawn` so back-to-back HTTP requests
     // can never race in the microsecond window before the async task is first polled.
     let pre_run_id = start_thread_stream(&clean_id);
+    let spawn_tok = spawn_token.unwrap_or(0);
     let tid_cl = clean_id.clone();
     tokio::spawn(async move {
-        let _pending_guard = PendingSpawnGuard(tid_cl.clone());
+        let _pending_guard = PendingSpawnGuard(tid_cl.clone(), spawn_tok);
         let _stream_guard = ThreadRunGuard(tid_cl.clone(), pre_run_id);
         if let Err(err) =
             run_agent_turn_with_attachments(tid_cl.clone(), prompt, mode, cfg, attachments).await
@@ -637,6 +784,157 @@ pub fn enqueue_or_spawn_chat_turn_with_attachments(
         "ok": true,
         "started": true,
         "queued": false,
+        "run_id": pre_run_id,
+        "thread_id": clean_id,
+    })
+}
+
+/// Atomically marks only the currently running turn's `run_id` as interrupted and pre-claims
+/// `ACTIVE_THREAD_STREAMS` + `PENDING_BACKGROUND_SPAWNS` with a brand-new `(run_id, spawn_token)`
+/// before spawning the replacement turn. Guarantees zero stop->send race conditions and prevents
+/// the superseded turn's `ThreadRunGuard` / `PendingSpawnGuard` teardown from disturbing the new turn.
+pub fn interrupt_and_spawn_chat_turn(
+    thread_id: String,
+    prompt: String,
+    mode: String,
+    cfg: AppConfig,
+) -> Value {
+    interrupt_and_spawn_chat_turn_with_attachments(thread_id, prompt, mode, cfg, Vec::new(), None)
+}
+
+pub fn interrupt_and_spawn_chat_turn_with_attachments(
+    thread_id: String,
+    mut prompt: String,
+    mut mode: String,
+    mut cfg: AppConfig,
+    mut attachments: Vec<Value>,
+    promote_queue_id: Option<&str>,
+) -> Value {
+    let clean_id = {
+        let trimmed = thread_id.trim();
+        if trimmed.is_empty() {
+            "thread-main".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    };
+
+    let mut promoted_qid = String::new();
+    if let Some(qid) = promote_queue_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(item) = take_queued_thread_prompt_by_id(&clean_id, qid)
+    {
+        promoted_qid = item.queue_id.clone();
+        if prompt.trim().is_empty() {
+            prompt = item.prompt;
+        }
+        if attachments.is_empty() && !item.attachments.is_empty() {
+            attachments = item.attachments;
+        }
+        if mode.trim().is_empty() {
+            mode = item.mode;
+        }
+        if cfg.model.trim().is_empty() {
+            cfg = item.cfg;
+        }
+    }
+
+    let now = now_unix_secs();
+    let new_run_id = NEXT_THREAD_RUN_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let new_spawn_tok = NEXT_SPAWN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let queued_prompts = get_queued_thread_prompts(&clean_id);
+
+    // Atomic handoff under consistent lock order: ACTIVE_THREAD_STREAMS -> PENDING_BACKGROUND_SPAWNS -> THREAD_INTERRUPTS
+    let old_run_id = {
+        let mut streams = ACTIVE_THREAD_STREAMS.lock().unwrap();
+        let old_rid = streams.get(&clean_id).map(|st| st.run_id);
+        if let Some(rid) = old_rid {
+            mark_run_id_interrupted(rid);
+        }
+        let mut pending = PENDING_BACKGROUND_SPAWNS.lock().unwrap();
+        pending.insert(clean_id.clone(), new_spawn_tok);
+        let mut interrupts = THREAD_INTERRUPTS.lock().unwrap();
+        interrupts.remove(&clean_id);
+        let state = ActiveThreadStreamState {
+            thread_id: clean_id.clone(),
+            running: true,
+            run_id: new_run_id,
+            step: 1,
+            thinking_buffer: String::new(),
+            thinking_buf: String::new(),
+            text_buffer: String::new(),
+            text_buf: String::new(),
+            active_tool_name: String::new(),
+            active_tool: String::new(),
+            active_tool_args: String::new(),
+            queued_prompts: queued_prompts.clone(),
+            started_at: now,
+            updated_at: now,
+        };
+        streams.insert(clean_id.clone(), state);
+        crate::cua::set_agent_turn_active_count(streams.len());
+        old_rid
+    };
+
+    // Interrupt descendant subagent threads (strictly excluding `clean_id` itself!)
+    if let Ok(Some(base)) = crate::db::get_thread_by_id_or_path(&clean_id, "self") {
+        let base_prefix = format!(
+            "{}/",
+            base.agent_path.trim_end_matches('/').to_ascii_lowercase()
+        );
+        if let Ok(tree) = crate::db::list_tree_threads(&base.root_thread_id) {
+            for t in tree {
+                if t.id != clean_id
+                    && (t.parent_thread_id == base.id
+                        || (base.depth > 0
+                            && t.agent_path.to_ascii_lowercase().starts_with(&base_prefix))
+                        || (base.depth == 0 && t.root_thread_id == base.id))
+                {
+                    let _ = interrupt_thread_subtree(&t.id);
+                }
+            }
+        }
+    }
+
+    let _ = crate::interactive::clear_thread_steers(&clean_id);
+    crate::interactive::cancel_pending_interactions_for_thread(&clean_id);
+
+    emit_event(
+        "thread_run_state",
+        json!({
+            "thread_id": clean_id,
+            "running": true,
+            "step": 1,
+            "run_id": new_run_id,
+            "interrupted_run_id": old_run_id.unwrap_or(0),
+        }),
+    );
+
+    let tid_cl = clean_id.clone();
+    tokio::spawn(async move {
+        let _pending_guard = PendingSpawnGuard(tid_cl.clone(), new_spawn_tok);
+        let _stream_guard = ThreadRunGuard(tid_cl.clone(), new_run_id);
+        if let Err(err) =
+            run_agent_turn_with_attachments(tid_cl.clone(), prompt, mode, cfg, attachments).await
+        {
+            emit_event(
+                "error",
+                json!({
+                    "thread_id": tid_cl,
+                    "run_id": new_run_id,
+                    "error": err.to_string(),
+                }),
+            );
+        }
+    });
+
+    json!({
+        "ok": true,
+        "started": true,
+        "queued": false,
+        "interrupted_run_id": old_run_id.unwrap_or(0),
+        "run_id": new_run_id,
+        "promoted_queue_id": if promoted_qid.is_empty() { Value::Null } else { json!(promoted_qid) },
+        "queued_prompts": queued_prompts,
         "thread_id": clean_id,
     })
 }
@@ -728,10 +1026,10 @@ pub fn spawn_background_agent_turn(
         );
         return;
     }
-    {
+    let spawn_tok = {
         let active_now = get_active_thread_stream(&clean_id).is_some();
         let mut pending = PENDING_BACKGROUND_SPAWNS.lock().unwrap();
-        if active_now || !pending.insert(clean_id.clone()) {
+        if active_now || pending.contains_key(&clean_id) {
             if !is_auto_wake && !prompt.trim().is_empty() {
                 let _ = crate::db::send_agent_envelope(
                     &clean_id,
@@ -743,11 +1041,14 @@ pub fn spawn_background_agent_turn(
             }
             return;
         }
-    }
+        let tok = NEXT_SPAWN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        pending.insert(clean_id.clone(), tok);
+        tok
+    };
     clear_thread_interrupt(&clean_id);
     let _ = crate::db::update_thread_agent_status(&clean_id, "running");
     tokio::spawn(async move {
-        let _pending_guard = PendingSpawnGuard(clean_id.clone());
+        let _pending_guard = PendingSpawnGuard(clean_id.clone(), spawn_tok);
         let fut = Box::pin(run_agent_turn(clean_id.clone(), prompt, mode, cfg));
         if let Err(e) = fut.await {
             let _ = crate::db::update_thread_agent_status(&clean_id, "error");
@@ -776,17 +1077,20 @@ pub fn spawn_crew_director_wake_turn(root_thread_id: String, cfg: AppConfig) {
     if !consume_tree_wake_budget(&clean_id) {
         return;
     }
-    {
+    let spawn_tok = {
         let active_now = get_active_thread_stream(&clean_id).is_some();
         let mut pending = PENDING_BACKGROUND_SPAWNS.lock().unwrap();
-        if active_now || !pending.insert(clean_id.clone()) {
+        if active_now || pending.contains_key(&clean_id) {
             return;
         }
-    }
+        let tok = NEXT_SPAWN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        pending.insert(clean_id.clone(), tok);
+        tok
+    };
     clear_thread_interrupt(&clean_id);
     let _ = crate::db::update_thread_agent_status(&clean_id, "running");
     tokio::spawn(async move {
-        let _pending_guard = PendingSpawnGuard(clean_id.clone());
+        let _pending_guard = PendingSpawnGuard(clean_id.clone(), spawn_tok);
         let fut = Box::pin(run_agent_turn(
             clean_id.clone(),
             "[CREW_DIRECTOR_AUTO_WAKE]".to_string(),
@@ -1465,6 +1769,7 @@ fn finish_thread_stream(thread_id: &str, run_id: u64) {
 struct ThreadRunGuard(String, u64);
 impl Drop for ThreadRunGuard {
     fn drop(&mut self) {
+        clear_run_id_interrupted(self.1);
         finish_thread_stream(&self.0, self.1);
     }
 }
@@ -4428,7 +4733,7 @@ pub(crate) fn set_idle_thread_workspace(
     let tree = crate::db::list_tree_threads(thread_id)?;
     if tree.iter().any(|t| {
         streams.contains_key(&t.id)
-            || pending_spawns.contains(&t.id)
+            || pending_spawns.contains_key(&t.id)
             || queued.get(&t.id).is_some_and(|prompts| !prompts.is_empty())
             || matches!(t.agent_status.as_str(), "running" | "waiting")
     }) {
@@ -13199,6 +13504,9 @@ pub async fn run_agent_turn_with_attachments(
         emit_event("threads_updated", json!({ "thread_id": thread_id }));
     }
 
+    // Any steer sent prior to this point is already persisted in SQLite `messages`,
+    // so clear pre-turn mailbox entries before loading DB history to prevent duplicate injection on step 1.
+    let _ = crate::interactive::clear_thread_steers(&thread_id);
     let db_msgs = crate::db::list_active_context_messages(&thread_id).unwrap_or_default();
     let mut history: Vec<LlmTurnMessage> = reconstruct_llm_history_from_db_messages(db_msgs);
     if user_prompt.trim() == "[CREW_DIRECTOR_AUTO_WAKE]"
@@ -13245,31 +13553,33 @@ pub async fn run_agent_turn_with_attachments(
     while step < step_budget {
         let step_num = step + 1;
         step += 1;
-        if is_interrupted() || is_thread_interrupted(&thread_id) {
+        if is_turn_interrupted(&thread_id, run_id) {
             was_interrupted = true;
             if is_interrupted() {
                 interrupt_all_active_threads();
                 clear_interrupt();
             }
-            clear_thread_interrupt(&thread_id);
-            clear_queued_thread_prompts(&thread_id);
-            let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
-            if let Some(ref me) = thread_meta
-                && me.depth > 0
-                && !is_crew_worker
-            {
-                let _ = fire_subagent_lifecycle_hooks(
-                    "SubagentInterrupt",
-                    me,
-                    "Subagent turn interrupted",
-                    &cfg,
-                )
-                .await;
+            if !is_thread_superseded_by_newer_run(&thread_id, run_id) {
+                clear_thread_interrupt(&thread_id);
+                clear_queued_thread_prompts(&thread_id);
+                let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
+                if let Some(ref me) = thread_meta
+                    && me.depth > 0
+                    && !is_crew_worker
+                {
+                    let _ = fire_subagent_lifecycle_hooks(
+                        "SubagentInterrupt",
+                        me,
+                        "Subagent turn interrupted",
+                        &cfg,
+                    )
+                    .await;
+                }
+                emit_event(
+                    "emergency_stop",
+                    json!({ "thread_id": thread_id, "run_id": run_id, "step": step_num }),
+                );
             }
-            emit_event(
-                "emergency_stop",
-                json!({ "thread_id": thread_id, "step": step_num }),
-            );
             break;
         }
 
@@ -13452,18 +13762,22 @@ pub async fn run_agent_turn_with_attachments(
                 &tools,
                 |delta| match delta {
                     StreamDelta::Thinking(t) => {
-                        append_thread_thinking_delta(&tid_think, &t);
-                        emit_event(
-                            "thinking_delta",
-                            json!({ "thread_id": tid_think, "step": step_num, "delta": t }),
-                        );
+                        if !is_turn_interrupted(&tid_think, run_id) {
+                            append_thread_thinking_delta(&tid_think, &t);
+                            emit_event(
+                                "thinking_delta",
+                                json!({ "thread_id": tid_think, "run_id": run_id, "step": step_num, "delta": t }),
+                            );
+                        }
                     }
                     StreamDelta::Text(c) => {
-                        append_thread_text_delta(&tid_text, &c);
-                        emit_event(
-                            "text_delta",
-                            json!({ "thread_id": tid_text, "step": step_num, "delta": c }),
-                        );
+                        if !is_turn_interrupted(&tid_text, run_id) {
+                            append_thread_text_delta(&tid_text, &c);
+                            emit_event(
+                                "text_delta",
+                                json!({ "thread_id": tid_text, "run_id": run_id, "step": step_num, "delta": c }),
+                            );
+                        }
                     }
                 },
             )
@@ -13473,8 +13787,7 @@ pub async fn run_agent_turn_with_attachments(
                 Err(e) => {
                     let err_str = e.to_string();
                     if llm_attempt < MAX_LLM_ATTEMPTS
-                        && !is_interrupted()
-                        && !is_thread_interrupted(&thread_id)
+                        && !is_turn_interrupted(&thread_id, run_id)
                         && !is_interrupt_error_message(&err_str)
                         && crate::llm::is_retryable_llm_error(&err_str)
                     {
@@ -13533,8 +13846,7 @@ pub async fn run_agent_turn_with_attachments(
                 }
                 Err(e) => {
                     let err_str = e.to_string();
-                    if is_interrupted()
-                        || is_thread_interrupted(&thread_id)
+                    if is_turn_interrupted(&thread_id, run_id)
                         || is_interrupt_error_message(&err_str)
                     {
                         was_interrupted = true;
@@ -13542,25 +13854,27 @@ pub async fn run_agent_turn_with_attachments(
                             interrupt_all_active_threads();
                             clear_interrupt();
                         }
-                        clear_thread_interrupt(&thread_id);
-                        clear_queued_thread_prompts(&thread_id);
-                        let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
-                        finish_thread_stream(&thread_id, run_id);
-                        if let Some(ref me) = thread_meta
-                            && me.depth > 0
-                        {
-                            let _ = fire_subagent_lifecycle_hooks(
-                                "SubagentInterrupt",
-                                me,
-                                "Subagent turn interrupted",
-                                &cfg,
-                            )
-                            .await;
+                        if !is_thread_superseded_by_newer_run(&thread_id, run_id) {
+                            clear_thread_interrupt(&thread_id);
+                            clear_queued_thread_prompts(&thread_id);
+                            let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
+                            finish_thread_stream(&thread_id, run_id);
+                            if let Some(ref me) = thread_meta
+                                && me.depth > 0
+                            {
+                                let _ = fire_subagent_lifecycle_hooks(
+                                    "SubagentInterrupt",
+                                    me,
+                                    "Subagent turn interrupted",
+                                    &cfg,
+                                )
+                                .await;
+                            }
+                            emit_event(
+                                "emergency_stop",
+                                json!({ "thread_id": thread_id, "run_id": run_id, "step": step_num }),
+                            );
                         }
-                        emit_event(
-                            "emergency_stop",
-                            json!({ "thread_id": thread_id, "step": step_num }),
-                        );
                         break;
                     }
                     crate::artex::record_llm_trip(&cfg.model, &err_str);
@@ -13601,32 +13915,34 @@ pub async fn run_agent_turn_with_attachments(
             }
         }
 
-        if is_interrupted() || is_thread_interrupted(&thread_id) {
+        if is_turn_interrupted(&thread_id, run_id) {
             was_interrupted = true;
             if is_interrupted() {
                 interrupt_all_active_threads();
                 clear_interrupt();
             }
-            clear_thread_interrupt(&thread_id);
-            clear_queued_thread_prompts(&thread_id);
-            let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
-            finish_thread_stream(&thread_id, run_id);
-            if let Some(ref me) = thread_meta
-                && me.depth > 0
-                && !is_crew_worker
-            {
-                let _ = fire_subagent_lifecycle_hooks(
-                    "SubagentInterrupt",
-                    me,
-                    "Subagent turn interrupted",
-                    &cfg,
-                )
-                .await;
+            if !is_thread_superseded_by_newer_run(&thread_id, run_id) {
+                clear_thread_interrupt(&thread_id);
+                clear_queued_thread_prompts(&thread_id);
+                let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
+                finish_thread_stream(&thread_id, run_id);
+                if let Some(ref me) = thread_meta
+                    && me.depth > 0
+                    && !is_crew_worker
+                {
+                    let _ = fire_subagent_lifecycle_hooks(
+                        "SubagentInterrupt",
+                        me,
+                        "Subagent turn interrupted",
+                        &cfg,
+                    )
+                    .await;
+                }
+                emit_event(
+                    "emergency_stop",
+                    json!({ "thread_id": thread_id, "run_id": run_id, "step": step_num }),
+                );
             }
-            emit_event(
-                "emergency_stop",
-                json!({ "thread_id": thread_id, "step": step_num }),
-            );
             break;
         }
 
@@ -13688,6 +14004,37 @@ pub async fn run_agent_turn_with_attachments(
         }
 
         if llm_res.tool_calls.is_empty() {
+            // Drain any live steers that arrived while streaming this final step so they are never silently dropped.
+            let late_steers = crate::interactive::drain_thread_steers(&thread_id);
+            if !late_steers.is_empty() {
+                if !llm_res.content.trim().is_empty() {
+                    history.push(LlmTurnMessage {
+                        role: "assistant".to_string(),
+                        content: llm_res.content.clone(),
+                        image_b64: None,
+                        tool_call_id: None,
+                        tool_name: None,
+                        tool_calls: Vec::new(),
+                    });
+                }
+                let joined = late_steers
+                    .iter()
+                    .map(|s| s.message.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                history.push(LlmTurnMessage {
+                    role: "user".to_string(),
+                    content: format!("<urgent_user_steer>\n{joined}\n</urgent_user_steer>"),
+                    image_b64: None,
+                    tool_call_id: None,
+                    tool_name: None,
+                    tool_calls: Vec::new(),
+                });
+                if step >= step_budget {
+                    step_budget = step.saturating_add(4);
+                }
+                continue;
+            }
             if let Some(first_queued) = pop_next_queued_thread_prompt(&thread_id) {
                 if !llm_res.content.trim().is_empty() {
                     history.push(LlmTurnMessage {
@@ -14122,7 +14469,7 @@ pub async fn run_agent_turn_with_attachments(
             if crew_parked_for_wait {
                 break;
             }
-            if was_interrupted || is_interrupted() || is_thread_interrupted(&thread_id) {
+            if was_interrupted || is_turn_interrupted(&thread_id, run_id) {
                 was_interrupted = true;
                 break;
             }
@@ -14137,26 +14484,28 @@ pub async fn run_agent_turn_with_attachments(
                 interrupt_all_active_threads();
                 clear_interrupt();
             }
-            clear_thread_interrupt(&thread_id);
-            clear_queued_thread_prompts(&thread_id);
-            let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
-            finish_thread_stream(&thread_id, run_id);
-            if let Some(ref me) = thread_meta
-                && me.depth > 0
-                && !is_crew_worker
-            {
-                let _ = fire_subagent_lifecycle_hooks(
-                    "SubagentInterrupt",
-                    me,
-                    "Subagent turn interrupted",
-                    &cfg,
-                )
-                .await;
+            if !is_thread_superseded_by_newer_run(&thread_id, run_id) {
+                clear_thread_interrupt(&thread_id);
+                clear_queued_thread_prompts(&thread_id);
+                let _ = crate::db::update_thread_agent_status(&thread_id, "interrupted");
+                finish_thread_stream(&thread_id, run_id);
+                if let Some(ref me) = thread_meta
+                    && me.depth > 0
+                    && !is_crew_worker
+                {
+                    let _ = fire_subagent_lifecycle_hooks(
+                        "SubagentInterrupt",
+                        me,
+                        "Subagent turn interrupted",
+                        &cfg,
+                    )
+                    .await;
+                }
+                emit_event(
+                    "emergency_stop",
+                    json!({ "thread_id": thread_id, "run_id": run_id, "step": step_num }),
+                );
             }
-            emit_event(
-                "emergency_stop",
-                json!({ "thread_id": thread_id, "step": step_num }),
-            );
             break;
         }
     }
@@ -14221,7 +14570,7 @@ pub async fn run_agent_turn_with_attachments(
             let parent_busy = get_active_thread_stream(&me.parent_thread_id).is_some()
                 || PENDING_BACKGROUND_SPAWNS
                     .lock()
-                    .map(|s| s.contains(&me.parent_thread_id))
+                    .map(|s| s.contains_key(&me.parent_thread_id))
                     .unwrap_or(false)
                 || parent_opt
                     .as_ref()
@@ -14256,7 +14605,7 @@ pub async fn run_agent_turn_with_attachments(
                                 || get_active_thread_stream(&t.id).is_some()
                                 || PENDING_BACKGROUND_SPAWNS
                                     .lock()
-                                    .map(|s| s.contains(&t.id))
+                                    .map(|s| s.contains_key(&t.id))
                                     .unwrap_or(false))
                     });
                 if !other_running
@@ -14306,22 +14655,28 @@ pub async fn run_agent_turn_with_attachments(
         );
     }
 
-    let final_ctx_stats = crate::artex::get_thread_context_stats(&thread_id);
-    emit_event(
-        "turn_done",
-        json!({
-            "thread_id": thread_id,
-            "final_text": final_text,
-            "interrupted": was_interrupted,
-            "context_stats": final_ctx_stats,
-        }),
-    );
+    let superseded_by_newer = was_interrupted && is_thread_superseded_by_newer_run(&thread_id, run_id);
+    if !superseded_by_newer {
+        let final_ctx_stats = crate::artex::get_thread_context_stats(&thread_id);
+        emit_event(
+            "turn_done",
+            json!({
+                "thread_id": thread_id,
+                "run_id": run_id,
+                "final_text": final_text,
+                "interrupted": was_interrupted,
+                "context_stats": final_ctx_stats,
+            }),
+        );
+    }
 
     Ok(json!({
         "ok": true,
         "thread_id": thread_id,
+        "run_id": run_id,
         "final_text": final_text,
         "interrupted": was_interrupted,
+        "superseded": superseded_by_newer,
     }))
 }
 
@@ -14407,7 +14762,7 @@ pub async fn run_single_routine_now(routine_id: &str) -> Result<Value> {
         };
         let is_pending_spawn = PENDING_BACKGROUND_SPAWNS
             .lock()
-            .map(|s| s.contains(&tid))
+            .map(|s| s.contains_key(&tid))
             .unwrap_or(false);
         if get_active_thread_stream(&tid).is_some() || is_pending_spawn {
             summary = format!("Skipped agent_prompt routine (thread '{tid}' is currently busy)");
@@ -16724,5 +17079,112 @@ mod config_tool_redaction_tests {
             assert_eq!(evaluate_permission_gate(mode, RiskLevel::Destructive), PermissionGateOutcome::BlockPlanMode);
             assert_eq!(evaluate_permission_gate(mode, RiskLevel::Blocked), PermissionGateOutcome::BlockSafety);
         }
+    }
+
+    #[tokio::test]
+    async fn interrupt_and_spawn_chat_turn_isolates_run_generations_and_guards() {
+        let thread = crate::db::create_thread("Interrupt Gen Test", "auto", "gpt-6-astra", "high")
+            .expect("create_thread");
+        let tid = thread.id.clone();
+
+        // Simulate an in-flight turn holding ACTIVE_THREAD_STREAMS + PENDING_BACKGROUND_SPAWNS + stale steer
+        let old_tok = super::NEXT_SPAWN_TOKEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            super::PENDING_BACKGROUND_SPAWNS
+                .lock()
+                .unwrap()
+                .insert(tid.clone(), old_tok);
+        }
+        let old_run_id = super::start_thread_stream(&tid);
+        let old_pending_guard = super::PendingSpawnGuard(tid.clone(), old_tok);
+        let old_run_guard = super::ThreadRunGuard(tid.clone(), old_run_id);
+        let _ = crate::interactive::push_thread_steer(&tid, "stale mid-turn steer");
+
+        // Enqueue 2 next-turn prompts while old turn is active
+        let cfg = crate::server::get_config();
+        let q1 = super::enqueue_or_spawn_chat_turn(
+            tid.clone(),
+            "/compact".to_string(),
+            "auto".to_string(),
+            cfg.clone(),
+        );
+        let q2 = super::enqueue_or_spawn_chat_turn(
+            tid.clone(),
+            "두 번째 예약 메시지".to_string(),
+            "auto".to_string(),
+            cfg.clone(),
+        );
+        assert_eq!(q1["queued"], true);
+        assert_eq!(q2["queued"], true);
+        let q1_id = q1["queue_id"].as_str().unwrap().to_string();
+        assert_eq!(super::get_queued_thread_prompts(&tid).len(), 2);
+
+        // Atomic interrupt-and-spawn promoting q1 must mark ONLY old_run_id interrupted,
+        // NOT set THREAD_INTERRUPTS for the new run, preserve q2, clear stale steer, and allocate new_run_id > old_run_id.
+        let res = super::interrupt_and_spawn_chat_turn_with_attachments(
+            tid.clone(),
+            String::new(),
+            "auto".to_string(),
+            cfg,
+            Vec::new(),
+            Some(&q1_id),
+        );
+        assert_eq!(res["ok"], true);
+        assert_eq!(res["started"], true);
+        assert_eq!(res["queued"], false);
+        assert_eq!(res["interrupted_run_id"], old_run_id);
+        assert_eq!(res["promoted_queue_id"], q1_id);
+        let new_run_id = res["run_id"].as_u64().unwrap_or(0);
+        assert!(new_run_id > old_run_id);
+        assert!(super::is_run_id_interrupted(old_run_id));
+        assert!(!super::is_run_id_interrupted(new_run_id));
+        assert!(!super::is_thread_interrupted(&tid));
+        assert!(super::is_turn_interrupted(&tid, old_run_id));
+        assert!(super::is_thread_superseded_by_newer_run(&tid, old_run_id));
+        assert!(!super::is_turn_interrupted(&tid, new_run_id));
+        assert!(super::is_run_still_current(&tid, new_run_id));
+        assert!(crate::interactive::drain_thread_steers(&tid).is_empty());
+        assert_eq!(super::get_queued_thread_prompts(&tid).len(), 1);
+
+        // Dropping the superseded old run's guards MUST NOT clobber the new run's active stream, pending spawn, or queue!
+        drop(old_pending_guard);
+        drop(old_run_guard);
+        assert!(!super::is_run_id_interrupted(old_run_id));
+        assert!(super::is_run_still_current(&tid, new_run_id));
+        assert!(!super::is_thread_interrupted(&tid));
+        assert_eq!(super::get_queued_thread_prompts(&tid).len(), 1);
+
+        // Cleanup
+        let _ = super::clear_queued_thread_prompts(&tid);
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _ = crate::db::delete_thread(&tid);
+    }
+
+    #[test]
+    fn reconstruct_llm_history_preserves_persisted_user_steer_once() {
+        let thread = crate::db::create_thread("Steer History Test", "auto", "gpt-6-astra", "high")
+            .expect("create_thread");
+        let tid = thread.id.clone();
+        crate::db::append_message(&tid, "user", "초기 요청", "", "", "", "", "{}").unwrap();
+        crate::db::append_message(&tid, "assistant", "진행 중입니다.", "", "", "", "", "{}").unwrap();
+        crate::db::append_message(
+            &tid,
+            "user",
+            "테스트부터 먼저 작성해줘",
+            "",
+            "user_steer",
+            "",
+            "",
+            r#"{"steer":true,"steer_id":"str_hist1"}"#,
+        )
+        .unwrap();
+
+        let db_msgs = crate::db::list_messages(&tid).unwrap();
+        let history = super::reconstruct_llm_history_from_db_messages(db_msgs);
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[2].role, "user");
+        assert_eq!(history[2].content, "테스트부터 먼저 작성해줘");
+
+        let _ = crate::db::delete_thread(&tid);
     }
 }
