@@ -81,6 +81,7 @@ export function initDialogs({
   const checkUpdateBtn = document.getElementById("checkUpdateBtn");
   const applyUpdateBtn = document.getElementById("applyUpdateBtn");
   const updateResultEl = document.getElementById("updateResult");
+  const settingsUpdateGroup = document.getElementById("settingsUpdateGroup");
   const themeGroup = document.getElementById("triThemeGroup");
 
   const onboardingDialog = document.getElementById("onboardingDialog");
@@ -494,7 +495,28 @@ export function initDialogs({
     return Promise.allSettled([rulesTask, skillsTask, subTask, oauthTask, ghTask]);
   }
 
-  function openSettings() {
+  function renderUpdateInfo(res) {
+    latestUpdateInfo = res || null;
+    const hasUpdate = Boolean(res?.ok !== false && (res?.update_available || res?.hasUpdate));
+    const ver = res?.latest_version || res?.latestVersion || getState().version;
+    if (updateResultEl) {
+      if (!res) {
+        updateResultEl.textContent = "";
+      } else {
+        updateResultEl.textContent = hasUpdate
+          ? `새 버전 v${ver} 사용 가능${res?.sha256 ? " · SHA-256 검증 지원" : ""}`
+          : `최신 버전 (AllUse v${getState().version}) 사용 중`;
+      }
+    }
+    if (applyUpdateBtn) {
+      applyUpdateBtn.hidden = !hasUpdate;
+      applyUpdateBtn.disabled = false;
+      applyUpdateBtn.textContent = hasUpdate ? `v${ver} 업데이트 적용` : "업데이트 적용";
+    }
+    return hasUpdate;
+  }
+
+  function openSettings({ focusUpdate = false, updateInfo = null } = {}) {
     if (!settingsDialog) return;
     if (onboardingDialog?.open) onboardingDialog.close();
     const st = getState();
@@ -507,13 +529,28 @@ export function initDialogs({
     if (setAutoRules) setAutoRules.checked = Boolean(cfg.auto_load_user_rules);
     if (setArtexEnabled) setArtexEnabled.checked = cfg.artex_enabled !== false;
     if (setSelfHeal) setSelfHeal.checked = Boolean(cfg.ai_self_heal_enabled);
-    if (updateResultEl) updateResultEl.textContent = "";
-    if (applyUpdateBtn) applyUpdateBtn.hidden = true;
+    if (updateInfo) {
+      renderUpdateInfo(updateInfo);
+    } else if (latestUpdateInfo && (latestUpdateInfo.update_available || latestUpdateInfo.hasUpdate)) {
+      renderUpdateInfo(latestUpdateInfo);
+    } else {
+      if (updateResultEl) updateResultEl.textContent = "";
+      if (applyUpdateBtn) {
+        applyUpdateBtn.hidden = true;
+        applyUpdateBtn.disabled = false;
+        applyUpdateBtn.textContent = "업데이트 적용";
+      }
+    }
     syncThemeButtons();
     syncAuthUI(st);
     syncPinnedMediaUI(cfg);
     settingsDialog.showModal();
     notifyOverlayCutout(settingsDialog, { fullscreen: true });
+    if (focusUpdate && settingsUpdateGroup) {
+      window.requestAnimationFrame(() => {
+        settingsUpdateGroup.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
+    }
     refreshSettingsInspectors();
   }
 
@@ -791,37 +828,69 @@ export function initDialogs({
   });
 
   checkUpdateBtn?.addEventListener("click", async () => {
+    const origLabel = checkUpdateBtn.textContent || "업데이트 확인";
+    checkUpdateBtn.disabled = true;
+    checkUpdateBtn.textContent = "확인 중…";
     if (updateResultEl) updateResultEl.textContent = "업데이트 확인 중…";
     if (applyUpdateBtn) applyUpdateBtn.hidden = true;
     try {
       const res = await api.checkUpdate();
-      latestUpdateInfo = res;
-      const hasUpdate = Boolean(res?.update_available || res?.hasUpdate);
-      const ver = res?.latest_version || res?.latestVersion || getState().version;
-      if (updateResultEl) {
-        updateResultEl.textContent = hasUpdate
-          ? `새 버전 v${ver} 사용 가능`
-          : `최신 버전 (AllUse v${getState().version}) 사용 중`;
-      }
-      if (applyUpdateBtn) applyUpdateBtn.hidden = !hasUpdate;
+      renderUpdateInfo(res);
+      window.dispatchEvent(new CustomEvent("alluse:update-info", { detail: res }));
     } catch {
       if (updateResultEl) updateResultEl.textContent = "업데이트 서버에 연결할 수 없습니다.";
+    } finally {
+      checkUpdateBtn.disabled = false;
+      checkUpdateBtn.textContent = origLabel;
     }
   });
 
   applyUpdateBtn?.addEventListener("click", async () => {
     if (!latestUpdateInfo) return;
+    const origLabel = applyUpdateBtn.textContent || "업데이트 적용";
     applyUpdateBtn.disabled = true;
+    applyUpdateBtn.textContent = "다운로드 · 검증 중…";
+    if (updateResultEl) {
+      updateResultEl.textContent = "업데이트 패키지를 다운로드하고 무결성을 검증하는 중…";
+    }
     try {
-      await api.applyUpdate({
-        download_url: latestUpdateInfo.download_url || latestUpdateInfo.downloadUrl,
-        version: latestUpdateInfo.latest_version || latestUpdateInfo.latestVersion,
+      const res = await api.applyUpdate({
+        download_url: latestUpdateInfo.download_url || latestUpdateInfo.downloadUrl || "",
+        version: latestUpdateInfo.latest_version || latestUpdateInfo.latestVersion || "",
+        sha256: latestUpdateInfo.sha256 || "",
+        file_name: latestUpdateInfo.asset_name || latestUpdateInfo.file_name || "",
       });
-      emitToast("업데이트 적용을 시작했습니다.", "ok");
+      if (res?.already_latest) {
+        if (updateResultEl) {
+          updateResultEl.textContent = `최신 버전 (AllUse v${getState().version}) 사용 중`;
+        }
+        applyUpdateBtn.hidden = true;
+        window.dispatchEvent(new CustomEvent("alluse:update-info", { detail: { ok: true, update_available: false } }));
+        emitToast("이미 최신 버전을 사용 중입니다.", "info");
+      } else {
+        const ver = res?.latest_version || latestUpdateInfo.latest_version || latestUpdateInfo.latestVersion || "";
+        const verifiedNote = res?.sha256_verified ? " · SHA-256 검증 완료" : "";
+        if (updateResultEl) {
+          updateResultEl.textContent = res?.launched
+            ? `v${ver} 설치 프로그램을 실행했습니다${verifiedNote}. 안내에 따라 업데이트를 완료하세요.`
+            : `v${ver} 업데이트 패키지를 준비했습니다${verifiedNote}.`;
+        }
+        emitToast(
+          res?.launched
+            ? `v${ver} 업데이트 설치를 시작했습니다${verifiedNote}.`
+            : `v${ver} 업데이트 패키지를 다운로드했습니다${verifiedNote}.`,
+          "ok",
+          4200,
+        );
+      }
     } catch (err) {
-      emitToast(`업데이트 적용 실패: ${err.message}`, "err");
+      if (updateResultEl) {
+        updateResultEl.textContent = `업데이트 적용 실패: ${err.message}`;
+      }
+      emitToast(`업데이트 적용 실패: ${err.message}`, "err", 4500);
     } finally {
       applyUpdateBtn.disabled = false;
+      applyUpdateBtn.textContent = origLabel;
     }
   });
 
@@ -829,6 +898,7 @@ export function initDialogs({
     openPalette,
     openSettings,
     openOnboardingIfNeeded,
+    setUpdateInfo: renderUpdateInfo,
     syncThemeButtons,
     syncAuthUI,
     clearPendingOAuthIfConnected,

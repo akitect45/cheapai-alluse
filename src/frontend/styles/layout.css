@@ -205,6 +205,25 @@
   color: var(--accent);
 }
 
+.update-pill-btn {
+  border-color: var(--accent-border);
+  background: var(--ink-1);
+  color: var(--ink-inverse);
+  font-weight: 600;
+}
+
+.update-pill-btn:hover {
+  border-color: var(--accent-border);
+  background: var(--ink-1);
+  color: var(--ink-inverse);
+  opacity: 0.9;
+}
+
+.update-pill-ver {
+  font-size: 11px;
+  font-weight: 600;
+}
+
 .win-controls {
   display: inline-flex;
   align-items: center;
@@ -734,5 +753,27 @@
 
   #toggleCanvasBtn span {
     display: none;
+  }
+
+  .update-pill-prefix {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
+  #updateAvailableBtn {
+    padding: 0;
+    justify-content: center;
+  }
+
+  .update-pill-ver {
+    display: none;
+  }
+}
+
+@media (pointer: coarse) {
+  .update-pill-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
   }
 }

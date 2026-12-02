@@ -49,6 +49,12 @@
           <button type="button" class="perm-seg-btn" data-mode="plan" title="읽기·분석·계획만 허용">Plan</button>
         </div>
 
+        <button id="updateAvailableBtn" type="button" class="topbar-pill-btn update-pill-btn" title="새 업데이트가 있습니다" aria-label="새 업데이트 확인" hidden>
+          <svg class="icon icon-sm" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 10.8V5.2M5.6 7.5L8 5.1l2.4 2.4"/></svg>
+          <span class="update-pill-prefix">업데이트</span>
+          <span id="updateAvailableVer" class="update-pill-ver mono"></span>
+        </button>
+
         <button id="toggleCanvasBtn" type="button" class="topbar-pill-btn" title="분할 캔버스 열기/닫기 (Ctrl+\)">
           <svg class="icon icon-sm" viewBox="0 0 16 16"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M9.5 2.5v11"/></svg>
           <span>캔버스</span>
@@ -449,7 +455,7 @@
         </div>
       </section>
 
-      <section class="settings-group">
+      <section id="settingsUpdateGroup" class="settings-group">
         <h3 class="settings-group-title">정보 · 업데이트</h3>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
           <div>

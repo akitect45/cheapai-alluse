@@ -117,7 +117,8 @@ export const api = {
   saveConfig: (patch) => request("/api/config", { method: "POST", body: patch }),
   refreshModels: () => request("/api/media/models"),
   testApi: (body) => request("/api/config/test-api", { method: "POST", body }),
-  checkUpdate: () => request("/api/app/check-update"),
+  checkUpdate: (opts = {}) =>
+    request(`/api/app/check-update${opts?.silent ? "?silent=1" : ""}`),
   applyUpdate: (body = {}) => request("/api/app/apply-update", { method: "POST", body }),
   getUsageDashboard: (model = "") =>
     request(`/api/app/usage-dashboard${model ? `?model=${encodeURIComponent(model)}` : ""}`),

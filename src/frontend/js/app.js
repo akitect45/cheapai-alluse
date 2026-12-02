@@ -2006,6 +2006,36 @@ document.getElementById("toggleCanvasBtn")?.addEventListener("click", () => {
 document.getElementById("openPaletteBtn")?.addEventListener("click", () => {
   dialogsApi.openPalette();
 });
+let latestBackgroundUpdate = null;
+
+function syncUpdateBadge(info) {
+  const btn = document.getElementById("updateAvailableBtn");
+  const verEl = document.getElementById("updateAvailableVer");
+  const hasUpdate = Boolean(info && info.ok !== false && (info.update_available || info.hasUpdate));
+  if (!hasUpdate) {
+    latestBackgroundUpdate = null;
+    if (btn) btn.hidden = true;
+    return;
+  }
+  latestBackgroundUpdate = info;
+  const ver = String(info.latest_version || info.latestVersion || "").replace(/^v/i, "").trim();
+  if (verEl) verEl.textContent = ver ? `v${ver}` : "";
+  if (btn) {
+    btn.title = ver ? `새 버전 v${ver} 업데이트 가능 — 클릭하여 확인` : "새 업데이트가 있습니다";
+    btn.setAttribute("aria-label", ver ? `새 버전 v${ver} 업데이트` : "새 업데이트 확인");
+    btn.hidden = false;
+  }
+  dialogsApi.setUpdateInfo(info);
+}
+
+window.addEventListener("alluse:update-info", (e) => {
+  syncUpdateBadge(e?.detail || null);
+});
+
+document.getElementById("updateAvailableBtn")?.addEventListener("click", () => {
+  dialogsApi.openSettings({ focusUpdate: true, updateInfo: latestBackgroundUpdate });
+});
+
 document.getElementById("openSettingsBtn")?.addEventListener("click", () => {
   dialogsApi.openSettings();
 });
@@ -2182,6 +2212,18 @@ async function boot() {
       }
     },
   });
+
+  // Non-blocking background update check 1.5s after boot (silent when offline or already latest)
+  window.setTimeout(() => {
+    api
+      .checkUpdate({ silent: true })
+      .then((res) => {
+        if (res && res.ok !== false && (res.update_available || res.hasUpdate)) {
+          syncUpdateBadge(res);
+        }
+      })
+      .catch(() => {});
+  }, 1500);
 }
 
 boot();
