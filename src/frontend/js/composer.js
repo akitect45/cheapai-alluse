@@ -500,15 +500,23 @@ export function initComposer({
     for (const file of files) {
       await stageLocalFile(file);
     }
+    syncUI(getState());
   });
 
   // Paste image/file support
   textarea?.addEventListener("paste", async (e) => {
     const items = Array.from(e.clipboardData?.files || []);
-    if (!items.length) return;
+    if (!items.length) {
+      window.setTimeout(() => {
+        resizeTextareaFallback();
+        syncUI(getState());
+      }, 0);
+      return;
+    }
     for (const file of items) {
       await stageLocalFile(file);
     }
+    syncUI(getState());
   });
 
   async function stageLocalFile(file) {
@@ -591,11 +599,15 @@ export function initComposer({
 
   function syncUI(st) {
     const streaming = Boolean(st.streamingByThread[st.activeThreadId]?.active);
+    const hasText = hasDraftText();
     const hasDraft = hasComposerInput(st);
 
     if (steerBanner) {
-      steerBanner.hidden = !streaming;
+      steerBanner.hidden = !(streaming && hasDraft);
       steerBanner.dataset.hasDraft = hasDraft ? "true" : "false";
+    }
+    if (steerNowBtn) {
+      steerNowBtn.disabled = !hasText;
     }
 
     if (sendBtn) {

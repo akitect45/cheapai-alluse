@@ -298,6 +298,10 @@
   max-width: 100%;
 }
 
+.steer-banner[hidden] {
+  display: none;
+}
+
 .steer-banner-copy {
   flex: 1 1 220px;
   min-width: 0;
