@@ -7,6 +7,7 @@ import {
   buildArtifactInlineCard,
   buildFollowupBar,
   buildQuestionCard,
+  normalizeFollowupList,
   renderPlanStrip,
 } from "./cards.js";
 import { initComposer } from "./composer.js";
@@ -1043,6 +1044,10 @@ async function handleQueueNext(rawPrompt) {
       created_at: Math.floor(Date.now() / 1000),
     };
     upsertThreadMessage(tid, optimisticMsg);
+    setState((s) => ({
+      ...s,
+      followupsByThread: { ...s.followupsByThread, [tid]: [] },
+    }));
     updateThreadStream(tid, (prev) => ({
       active: true,
       runId: Math.max(Number(prev?.runId || 0), Number(res?.run_id || 0)),
@@ -1416,6 +1421,7 @@ function handleSseEvent(ev) {
     if (ev.queue_id) {
       setState((s) => ({
         ...s,
+        followupsByThread: { ...s.followupsByThread, [tid]: [] },
         queuedPromptsByThread: {
           ...s.queuedPromptsByThread,
           [tid]: (s.queuedPromptsByThread[tid] || []).filter((q) => q.queue_id !== ev.queue_id),
@@ -1528,6 +1534,12 @@ function handleSseEvent(ev) {
   if (type === "thread_run_state") {
     if (isStaleRun) return;
     if (ev.running) {
+      if ((getState().followupsByThread[tid] || []).length) {
+        setState((s) => ({
+          ...s,
+          followupsByThread: { ...s.followupsByThread, [tid]: [] },
+        }));
+      }
       updateThreadStream(tid, (prev) => ({
         ...prev,
         active: true,
@@ -1799,7 +1811,7 @@ function handleSseEvent(ev) {
   }
 
   if (type === "followup_suggestions") {
-    const list = Array.isArray(ev.suggestions) ? ev.suggestions : [];
+    const list = normalizeFollowupList(ev.suggestions);
     setState((s) => ({
       ...s,
       followupsByThread: { ...s.followupsByThread, [tid]: list },

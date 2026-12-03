@@ -439,16 +439,56 @@ export function buildArtifactInlineCard(artifact, onOpenCanvas) {
   return card;
 }
 
+export function normalizeFollowupItem(item) {
+  if (typeof item === "string") {
+    const text = item.trim();
+    if (!text || text === "[object Object]") return null;
+    return { label: text, prompt: text, category: "" };
+  }
+  if (item && typeof item === "object") {
+    const rawLabel = typeof item.label === "string" ? item.label.trim() : "";
+    const rawPrompt = typeof item.prompt === "string" ? item.prompt.trim() : "";
+    const rawText = typeof item.text === "string" ? item.text.trim() : "";
+    const label = rawLabel || rawPrompt || rawText;
+    const prompt = rawPrompt || rawLabel || rawText;
+    const category = typeof item.category === "string" ? item.category.trim() : "";
+    if (!label || !prompt || label === "[object Object]" || prompt === "[object Object]") {
+      return null;
+    }
+    return { label, prompt, category };
+  }
+  return null;
+}
+
+export function normalizeFollowupList(followups = []) {
+  if (!Array.isArray(followups)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const raw of followups) {
+    const item = normalizeFollowupItem(raw);
+    if (!item) continue;
+    const key = `${item.label}\0${item.prompt}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
 export function buildFollowupBar(followups = [], onSelect) {
-  if (!Array.isArray(followups) || !followups.length) return null;
+  const items = normalizeFollowupList(followups);
+  if (!items.length) return null;
   const bar = document.createElement("div");
   bar.className = "followup-bar";
-  for (const text of followups.slice(0, 4)) {
+  for (const item of items) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "followup-chip";
-    btn.textContent = text;
-    btn.addEventListener("click", () => onSelect?.(text));
+    btn.textContent = item.label;
+    btn.title = item.prompt;
+    if (item.category) btn.dataset.category = item.category;
+    btn.addEventListener("click", () => onSelect?.(item.prompt, item));
     bar.appendChild(btn);
   }
   return bar;

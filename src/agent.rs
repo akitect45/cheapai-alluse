@@ -14646,13 +14646,15 @@ pub async fn run_agent_turn_with_attachments(
             &turn_tools_used,
             &cfg.language,
         );
-        emit_event(
-            "followup_suggestions",
-            json!({
-                "thread_id": thread_id,
-                "suggestions": followups,
-            }),
-        );
+        if !followups.is_empty() {
+            emit_event(
+                "followup_suggestions",
+                json!({
+                    "thread_id": thread_id,
+                    "suggestions": followups,
+                }),
+            );
+        }
     }
 
     let superseded_by_newer = was_interrupted && is_thread_superseded_by_newer_run(&thread_id, run_id);
