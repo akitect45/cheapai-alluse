@@ -341,22 +341,140 @@ export function createResyncCoalescer(resyncFn, { minIntervalMs = 250 } = {}) {
   };
 }
 
-export function reconcileThreadStreamFromSnapshot(prevStream, liveStream, { fetchedOk = true } = {}) {
+export function reconcileThreadStreamFromSnapshot(
+  prevStream,
+  liveStream,
+  { fetchedOk = true, snapshotStartedAt = 0, lastCompletedRunId = 0 } = {},
+) {
   if (!fetchedOk) return prevStream;
+
+  const prevActive = Boolean(prevStream?.active);
+  const prevRunId = Number(prevStream?.runId || 0);
+  const prevStep = Number(prevStream?.step || 0);
+  const prevStartedAt = Number(prevStream?.startedAt || 0);
+  const prevCompletedAt = Number(prevStream?.completedAt || 0);
+  const completedRunId = Math.max(
+    Number(lastCompletedRunId || 0),
+    Number(prevStream?.lastCompletedRunId || 0),
+    !prevActive ? prevRunId : 0,
+  );
+
   if (liveStream?.running) {
+    const liveRunId = Number(liveStream.run_id || 0);
+    const liveStep = Math.max(1, Number(liveStream.step || 1));
+    const liveThinking = typeof liveStream.thinking_buffer === "string" ? liveStream.thinking_buffer : "";
+    const liveText = typeof liveStream.text_buffer === "string" ? liveStream.text_buffer : "";
+
+    // Guard 1: Never revive a turn that already completed locally while the snapshot was in flight.
+    if (liveRunId > 0 && completedRunId > 0 && liveRunId <= completedRunId) {
+      return prevStream;
+    }
+    if (
+      !prevActive &&
+      snapshotStartedAt > 0 &&
+      prevCompletedAt >= snapshotStartedAt &&
+      (liveRunId === 0 || prevRunId === 0 || liveRunId <= completedRunId)
+    ) {
+      return prevStream;
+    }
+
+    // Guard 2: Never regress runId or clobber a newer/optimistic turn started after snapshotStartedAt.
+    if (liveRunId > 0 && prevRunId > 0 && liveRunId < prevRunId) {
+      return prevStream;
+    }
+    if (
+      prevActive &&
+      prevStream?.optimistic &&
+      snapshotStartedAt > 0 &&
+      prevStartedAt >= snapshotStartedAt &&
+      (liveRunId === 0 || liveRunId <= prevRunId)
+    ) {
+      return prevStream;
+    }
+
+    // Guard 3: Monotonic (runId, step) merge for an already-active run.
+    const sameActiveRun =
+      prevActive &&
+      !prevStream?.optimistic &&
+      (liveRunId === 0 || prevRunId === 0 || liveRunId === prevRunId);
+
+    if (sameActiveRun) {
+      if (prevStep > 0 && liveStep < prevStep) {
+        return prevStream;
+      }
+      if (liveStep === prevStep) {
+        const prevThinking = typeof prevStream?.thinking === "string" ? prevStream.thinking : "";
+        const prevText = typeof prevStream?.text === "string" ? prevStream.text : "";
+        const mergedThinking = liveThinking.length > prevThinking.length ? liveThinking : prevThinking;
+        const mergedText = liveText.length > prevText.length ? liveText : prevText;
+        return {
+          ...prevStream,
+          active: true,
+          optimistic: false,
+          runId: Math.max(liveRunId, prevRunId),
+          lastCompletedRunId: completedRunId,
+          completedAt: prevCompletedAt,
+          step: prevStep || liveStep,
+          startedAt: prevStartedAt || Number(liveStream.started_at || 0) * 1000 || Date.now(),
+          thinking: mergedThinking,
+          thinkingOpen: prevStream?.thinkingOpen ?? !mergedText,
+          thinkingDone: Boolean(mergedText || prevStream?.thinkingDone),
+          thinkingElapsedMs: prevStream?.thinkingElapsedMs || 0,
+          text: mergedText,
+          tools: Array.isArray(prevStream?.tools) ? prevStream.tools : [],
+        };
+      }
+      // Backend cleanly advanced to a newer step (server resets step buffers on step transition).
+      return {
+        ...prevStream,
+        active: true,
+        optimistic: false,
+        runId: Math.max(liveRunId, prevRunId),
+        lastCompletedRunId: completedRunId,
+        completedAt: prevCompletedAt,
+        step: liveStep,
+        startedAt: prevStartedAt || Number(liveStream.started_at || 0) * 1000 || Date.now(),
+        thinking: liveThinking,
+        thinkingOpen: !liveText,
+        thinkingDone: Boolean(liveText),
+        thinkingElapsedMs: prevStream?.thinkingElapsedMs || 0,
+        text: liveText,
+        tools: Array.isArray(prevStream?.tools) ? prevStream.tools : [],
+      };
+    }
+
+    // Hydrate a newly discovered or genuinely newer active run from snapshot.
     return {
       active: true,
-      runId: Number(liveStream.run_id || prevStream?.runId || 0),
-      step: Number(liveStream.step || prevStream?.step || 1),
-      startedAt: prevStream?.startedAt || (Number(liveStream.started_at || 0) * 1000) || Date.now(),
-      thinking: liveStream.thinking_buffer || prevStream?.thinking || "",
-      thinkingOpen: prevStream?.thinkingOpen ?? true,
-      thinkingDone: Boolean(liveStream.text_buffer || prevStream?.thinkingDone),
-      thinkingElapsedMs: prevStream?.thinkingElapsedMs || 0,
-      text: liveStream.text_buffer || prevStream?.text || "",
-      tools: prevStream?.tools || [],
+      optimistic: false,
+      runId: Math.max(liveRunId, prevRunId),
+      lastCompletedRunId: completedRunId,
+      completedAt: prevCompletedAt,
+      step: liveStep,
+      startedAt: Number(liveStream.started_at || 0) * 1000 || Date.now(),
+      thinking: liveThinking,
+      thinkingOpen: !liveText,
+      thinkingDone: Boolean(liveText),
+      thinkingElapsedMs: 0,
+      text: liveText,
+      tools: [],
     };
   }
+
+  // Snapshot reports no running turn: protect newer/optimistic active turns started after snapshotStartedAt.
+  const liveRunId = Number(liveStream?.run_id || 0);
+  if (prevActive) {
+    if (prevStream?.optimistic) {
+      return prevStream;
+    }
+    if (snapshotStartedAt > 0 && prevStartedAt >= snapshotStartedAt) {
+      return prevStream;
+    }
+    if (liveRunId > 0 && prevRunId > 0 && liveRunId < prevRunId) {
+      return prevStream;
+    }
+  }
+
   if (
     prevStream &&
     (prevStream.active ||
@@ -364,9 +482,13 @@ export function reconcileThreadStreamFromSnapshot(prevStream, liveStream, { fetc
       prevStream.thinking ||
       (Array.isArray(prevStream.tools) && prevStream.tools.length > 0))
   ) {
+    const resolvedRunId = Math.max(prevRunId, liveRunId);
     return {
       active: false,
-      runId: Math.max(Number(prevStream?.runId || 0), Number(liveStream?.run_id || 0)),
+      optimistic: false,
+      runId: resolvedRunId,
+      lastCompletedRunId: Math.max(completedRunId, resolvedRunId),
+      completedAt: prevCompletedAt || Date.now(),
       step: 0,
       startedAt: 0,
       thinking: "",
@@ -378,6 +500,70 @@ export function reconcileThreadStreamFromSnapshot(prevStream, liveStream, { fetc
     };
   }
   return prevStream;
+}
+
+export function mergeThreadMessagesFromSnapshot(
+  prevMessages = [],
+  snapshotMessages = [],
+  { snapshotStartedAt = 0 } = {},
+) {
+  const base = Array.isArray(snapshotMessages) ? [...snapshotMessages] : [];
+  if (!Array.isArray(prevMessages) || prevMessages.length === 0) {
+    return base;
+  }
+
+  const seenIds = new Set(base.map((m) => m?.id).filter(Boolean));
+  const tailSinceOppositeRole = (list, role) => {
+    const opposite = role === "user" ? "assistant" : "user";
+    let startIdx = 0;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (String(list[i]?.role || "").toLowerCase() === opposite) {
+        startIdx = i + 1;
+        break;
+      }
+    }
+    return list.slice(startIdx);
+  };
+
+  for (const m of prevMessages) {
+    if (!m || typeof m !== "object") continue;
+    const idStr = String(m.id || "");
+    const isOptimistic = idStr.startsWith("local-u-") || idStr.startsWith("local-steer-");
+    const addedAfterSnapshot =
+      snapshotStartedAt > 0 && Number(m._clientAddedAt || 0) >= snapshotStartedAt;
+
+    if (!isOptimistic && !addedAfterSnapshot) continue;
+    if (idStr && seenIds.has(idStr)) continue;
+
+    const role = String(m.role || "").toLowerCase();
+    const trimmed = String(m.content || "").trim();
+    const tail = tailSinceOppositeRole(base, role);
+
+    const alreadyPersisted = tail.some((existing) => {
+      if (!existing || String(existing.role || "").toLowerCase() !== role) return false;
+      if (m.steer_id && existing.steer_id && m.steer_id === existing.steer_id) return true;
+      if (Boolean(m.is_steer) !== Boolean(existing.is_steer)) return false;
+      const existingTrimmed = String(existing.content || "").trim();
+      if (trimmed && existingTrimmed === trimmed) return true;
+      if (
+        !trimmed &&
+        role === "assistant" &&
+        Array.isArray(m.tools) &&
+        m.tools.length > 0 &&
+        Array.isArray(existing.tools) &&
+        existing.tools.length >= m.tools.length
+      ) {
+        return true;
+      }
+      return false;
+    });
+
+    if (alreadyPersisted) continue;
+    base.push(m);
+    if (idStr) seenIds.add(idStr);
+  }
+
+  return base;
 }
 
 export function connectSse({ onEvent, onStatus, onResync }) {

@@ -5,6 +5,7 @@ import {
   connectSse,
   createResyncCoalescer,
   isNativeWebView,
+  mergeThreadMessagesFromSnapshot,
   reconcileThreadStreamFromSnapshot,
   withBasePath,
 } from "./api.js";
@@ -829,22 +830,36 @@ function extractDiffsFromMessages(messages = []) {
   return diffs;
 }
 
-async function loadThreadMessages(threadId, { preserveScroll = false } = {}) {
-  let msgFetchOk = true;
-  const [msgRes, planRes, artRes, apRes, qRes] = await Promise.all([
-    api.listMessages(threadId).catch(() => {
-      msgFetchOk = false;
-      return { messages: [] };
-    }),
-    api.getPlan(threadId).catch(() => ({ plan: null })),
-    api.getArtifacts(threadId).catch(() => ({ artifacts: [] })),
-    api.getApprovals(threadId).catch(() => ({ approvals: [] })),
-    api.getQuestions(threadId).catch(() => ({ questions: [] })),
+async function loadThreadMessages(
+  threadId,
+  { preserveScroll = false, snapshotStartedAt = Date.now() } = {},
+) {
+  const [msgSettle, planSettle, artSettle, apSettle, qSettle] = await Promise.allSettled([
+    api.listMessages(threadId),
+    api.getPlan(threadId),
+    api.getArtifacts(threadId),
+    api.getApprovals(threadId),
+    api.getQuestions(threadId),
   ]);
+
+  const msgFetchOk =
+    msgSettle.status === "fulfilled" &&
+    Boolean(msgSettle.value) &&
+    typeof msgSettle.value === "object";
+  const msgRes = msgFetchOk ? msgSettle.value : null;
+  const planOk =
+    planSettle.status === "fulfilled" &&
+    Boolean(planSettle.value) &&
+    typeof planSettle.value === "object";
+  const artOk =
+    artSettle.status === "fulfilled" && Array.isArray(artSettle.value?.artifacts);
+  const apOk =
+    apSettle.status === "fulfilled" && Array.isArray(apSettle.value?.approvals);
+  const qOk =
+    qSettle.status === "fulfilled" && Array.isArray(qSettle.value?.questions);
 
   const rawMsgs = Array.isArray(msgRes?.messages) ? msgRes.messages : [];
   const msgs = normalizePersistedMessages(rawMsgs);
-  const hydratedDiffs = extractDiffsFromMessages(msgs);
   const queuedPrompts = Array.isArray(msgRes?.queued_prompts)
     ? msgRes.queued_prompts
     : Array.isArray(msgRes?.live_stream?.queued_prompts)
@@ -856,6 +871,7 @@ async function loadThreadMessages(threadId, { preserveScroll = false } = {}) {
     const prevStream = s.streamingByThread[threadId];
     const nextStream = reconcileThreadStreamFromSnapshot(prevStream, liveStream, {
       fetchedOk: msgFetchOk,
+      snapshotStartedAt,
     });
     const nextStreamingByThread =
       nextStream !== prevStream
@@ -865,10 +881,19 @@ async function loadThreadMessages(threadId, { preserveScroll = false } = {}) {
           }
         : s.streamingByThread;
 
+    const mergedMsgs = msgFetchOk
+      ? mergeThreadMessagesFromSnapshot(s.messagesByThread[threadId] || [], msgs, {
+          snapshotStartedAt,
+        })
+      : s.messagesByThread[threadId] || [];
+    const hydratedDiffs = msgFetchOk
+      ? extractDiffsFromMessages(mergedMsgs)
+      : s.diffsByThread[threadId] || [];
+
     return {
       ...s,
       messagesByThread: msgFetchOk
-        ? { ...s.messagesByThread, [threadId]: msgs }
+        ? { ...s.messagesByThread, [threadId]: mergedMsgs }
         : s.messagesByThread,
       queuedPromptsByThread: msgFetchOk
         ? { ...s.queuedPromptsByThread, [threadId]: queuedPrompts }
@@ -877,21 +902,18 @@ async function loadThreadMessages(threadId, { preserveScroll = false } = {}) {
       diffsByThread: msgFetchOk
         ? { ...s.diffsByThread, [threadId]: hydratedDiffs }
         : s.diffsByThread,
-      plansByThread: planRes?.plan
-        ? { ...s.plansByThread, [threadId]: planRes.plan }
-        : { ...s.plansByThread, [threadId]: null },
-      artifactsByThread: {
-        ...s.artifactsByThread,
-        [threadId]: Array.isArray(artRes?.artifacts) ? artRes.artifacts : [],
-      },
-      approvalsByThread: {
-        ...s.approvalsByThread,
-        [threadId]: Array.isArray(apRes?.approvals) ? apRes.approvals : [],
-      },
-      questionsByThread: {
-        ...s.questionsByThread,
-        [threadId]: Array.isArray(qRes?.questions) ? qRes.questions : [],
-      },
+      plansByThread: planOk
+        ? { ...s.plansByThread, [threadId]: planSettle.value.plan || null }
+        : s.plansByThread,
+      artifactsByThread: artOk
+        ? { ...s.artifactsByThread, [threadId]: artSettle.value.artifacts }
+        : s.artifactsByThread,
+      approvalsByThread: apOk
+        ? { ...s.approvalsByThread, [threadId]: apSettle.value.approvals }
+        : s.approvalsByThread,
+      questionsByThread: qOk
+        ? { ...s.questionsByThread, [threadId]: qSettle.value.questions }
+        : s.questionsByThread,
       contextStatsByThread: msgRes?.context_stats
         ? { ...s.contextStatsByThread, [threadId]: msgRes.context_stats }
         : s.contextStatsByThread,
@@ -904,10 +926,16 @@ async function loadThreadMessages(threadId, { preserveScroll = false } = {}) {
 }
 
 async function resyncStateAfterSseGap(_ev) {
+  const snapshotStartedAt = Date.now();
   const activeTid = getState().activeThreadId;
   const tasks = [api.listThreads(activeTid || "").catch(() => null)];
   if (activeTid) {
-    tasks.push(loadThreadMessages(activeTid, { preserveScroll: true }).catch(() => {}));
+    tasks.push(
+      loadThreadMessages(activeTid, {
+        preserveScroll: true,
+        snapshotStartedAt,
+      }).catch(() => {}),
+    );
   }
   const [threadsRes] = await Promise.all(tasks);
   if (threadsRes && Array.isArray(threadsRes.threads)) {
@@ -924,6 +952,7 @@ async function resyncStateAfterSseGap(_ev) {
         const live = activeByThread.get(tid) || null;
         const reconciled = reconcileThreadStreamFromSnapshot(prevStream, live, {
           fetchedOk: true,
+          snapshotStartedAt,
         });
         if (reconciled !== prevStream) {
           if (nextStreaming === s.streamingByThread) nextStreaming = { ...s.streamingByThread };
@@ -986,6 +1015,7 @@ async function sendUserPrompt(rawPrompt) {
     content: prompt,
     attachments,
     created_at: Math.floor(Date.now() / 1000),
+    _clientAddedAt: Date.now(),
   };
 
   setState((s) => ({
@@ -1001,7 +1031,13 @@ async function sendUserPrompt(rawPrompt) {
 
   updateThreadStream(tid, (prev) => ({
     active: true,
+    optimistic: true,
     runId: prev?.runId || 0,
+    lastCompletedRunId: Math.max(
+      Number(prev?.lastCompletedRunId || 0),
+      !prev?.active ? Number(prev?.runId || 0) : 0,
+    ),
+    completedAt: Number(prev?.completedAt || 0),
     step: 1,
     startedAt: Date.now(),
     thinking: "",
@@ -1045,6 +1081,7 @@ async function sendUserPrompt(rawPrompt) {
       updateThreadStream(tid, (prev) => ({
         ...prev,
         active: true,
+        optimistic: false,
         runId: Math.max(Number(prev?.runId || 0), Number(res.run_id)),
       }));
     }
@@ -1052,6 +1089,7 @@ async function sendUserPrompt(rawPrompt) {
     updateThreadStream(tid, (prev) => ({
       ...prev,
       active: false,
+      optimistic: false,
       text: prev.text || `요청 전송 실패: ${err.message}`,
     }));
     emitToast(`전송 실패: ${err.message}`, "err");
@@ -1115,6 +1153,7 @@ async function handleQueueNext(rawPrompt) {
       content: prompt,
       attachments,
       created_at: Math.floor(Date.now() / 1000),
+      _clientAddedAt: Date.now(),
     };
     upsertThreadMessage(tid, optimisticMsg);
     setState((s) => ({
@@ -1123,7 +1162,13 @@ async function handleQueueNext(rawPrompt) {
     }));
     updateThreadStream(tid, (prev) => ({
       active: true,
+      optimistic: !res?.run_id,
       runId: Math.max(Number(prev?.runId || 0), Number(res?.run_id || 0)),
+      lastCompletedRunId: Math.max(
+        Number(prev?.lastCompletedRunId || 0),
+        !prev?.active ? Number(prev?.runId || 0) : 0,
+      ),
+      completedAt: Number(prev?.completedAt || 0),
       step: 1,
       startedAt: Date.now(),
       thinking: "",
@@ -1157,6 +1202,7 @@ async function handleLiveSteer(text) {
     is_steer: true,
     steer_status: "queued",
     created_at: Math.floor(Date.now() / 1000),
+    _clientAddedAt: Date.now(),
   };
 
   upsertThreadMessage(tid, optimisticMsg);
@@ -1200,6 +1246,7 @@ async function handleInterruptAndSend(rawPrompt, { queueId = "", attachmentsOver
     content: prompt,
     attachments,
     created_at: Math.floor(Date.now() / 1000),
+    _clientAddedAt: Date.now(),
   };
 
   setState((s) => ({
@@ -1220,10 +1267,14 @@ async function handleInterruptAndSend(rawPrompt, { queueId = "", attachmentsOver
   upsertThreadMessage(tid, optimisticMsg);
 
   // Atomically swap local live stream to a fresh turn (prevents stale deltas from rendering while request is in flight)
-  const prevRunId = Number(st.streamingByThread[tid]?.runId || 0);
+  const prevStreamSnap = st.streamingByThread[tid];
+  const prevRunId = Number(prevStreamSnap?.runId || 0);
   updateThreadStream(tid, () => ({
     active: true,
+    optimistic: true,
     runId: prevRunId + 1,
+    lastCompletedRunId: Math.max(Number(prevStreamSnap?.lastCompletedRunId || 0), prevRunId),
+    completedAt: Number(prevStreamSnap?.completedAt || 0),
     step: 1,
     startedAt: Date.now(),
     thinking: "",
@@ -1253,6 +1304,7 @@ async function handleInterruptAndSend(rawPrompt, { queueId = "", attachmentsOver
       updateThreadStream(tid, (prev) => ({
         ...prev,
         active: true,
+        optimistic: false,
         runId: Math.max(Number(prev?.runId || 0), Number(res.run_id)),
       }));
     }
@@ -1274,6 +1326,7 @@ async function handleInterruptAndSend(rawPrompt, { queueId = "", attachmentsOver
     updateThreadStream(tid, (prev) => ({
       ...prev,
       active: false,
+      optimistic: false,
     }));
     renderChatFeed(getState());
     emitToast(`중단 후 바로 보내기 실패: ${err.message}`, "err");
@@ -1469,21 +1522,24 @@ function handleSseEvent(ev) {
   }
 
   if (type === "user_message") {
+    const addedAt = Date.now();
     if (ev.queue_id && curStream?.active && (curStream.text || curStream.tools?.length)) {
       const priorAssistant = {
-        id: `asst-preq-${Date.now()}`,
+        id: `asst-preq-${addedAt}`,
         thread_id: tid,
         role: "assistant",
         content: curStream.text || "",
         thinking: curStream.thinking || "",
         tools: curStream.tools || [],
         usage: getState().usageByThread[tid] || null,
-        created_at: Math.floor(Date.now() / 1000),
+        created_at: Math.floor(addedAt / 1000),
+        _clientAddedAt: addedAt,
       };
       upsertThreadMessage(tid, priorAssistant);
       updateThreadStream(tid, (prev) => ({
         ...prev,
         active: true,
+        optimistic: false,
         thinking: "",
         thinkingOpen: true,
         thinkingDone: false,
@@ -1493,6 +1549,7 @@ function handleSseEvent(ev) {
       }));
     }
     const normalized = normalizeUserMessage(ev);
+    normalized._clientAddedAt = addedAt;
     if (normalized.is_steer && !normalized.steer_status) {
       normalized.steer_status = "queued";
     }
@@ -1622,15 +1679,24 @@ function handleSseEvent(ev) {
       updateThreadStream(tid, (prev) => ({
         ...prev,
         active: true,
+        optimistic: false,
         runId: evRunId > 0 ? Math.max(Number(prev?.runId || 0), evRunId) : prev?.runId || 0,
         step: Number(ev.step || prev?.step || 1),
+        startedAt: prev?.startedAt || Date.now(),
       }));
       scheduleFeedRender();
     } else if (evRunId === 0 || evRunId >= Number(curStream?.runId || 0)) {
-      updateThreadStream(tid, (prev) => ({
-        ...prev,
-        active: false,
-      }));
+      updateThreadStream(tid, (prev) => {
+        const doneRunId = Math.max(Number(prev?.runId || 0), evRunId);
+        return {
+          ...prev,
+          active: false,
+          optimistic: false,
+          runId: doneRunId,
+          lastCompletedRunId: Math.max(Number(prev?.lastCompletedRunId || 0), doneRunId),
+          completedAt: Date.now(),
+        };
+      });
       scheduleFeedRender();
     }
     return;
@@ -1642,7 +1708,17 @@ function handleSseEvent(ev) {
       return;
     }
     if (!ev.thread_id || ev.thread_id === tid) {
-      updateThreadStream(tid, (prev) => ({ ...prev, active: false }));
+      updateThreadStream(tid, (prev) => {
+        const doneRunId = Math.max(Number(prev?.runId || 0), stoppedRunId);
+        return {
+          ...prev,
+          active: false,
+          optimistic: false,
+          runId: doneRunId,
+          lastCompletedRunId: Math.max(Number(prev?.lastCompletedRunId || 0), doneRunId),
+          completedAt: Date.now(),
+        };
+      });
       scheduleFeedRender();
     }
     return;
@@ -1650,10 +1726,13 @@ function handleSseEvent(ev) {
 
   if (type === "thinking_delta") {
     if (isStaleRun) return;
+    const evStep = Number(ev.step || 0);
     updateThreadStream(tid, (prev) => ({
       ...prev,
       active: true,
+      optimistic: false,
       runId: evRunId > 0 ? Math.max(Number(prev?.runId || 0), evRunId) : prev?.runId || 0,
+      step: evStep > 0 ? Math.max(Number(prev?.step || 0), evStep) : prev?.step || 1,
       thinking: prev.thinking + (ev.delta || ""),
       thinkingElapsedMs: Date.now() - (prev.startedAt || Date.now()),
     }));
@@ -1663,10 +1742,13 @@ function handleSseEvent(ev) {
 
   if (type === "text_delta") {
     if (isStaleRun) return;
+    const evStep = Number(ev.step || 0);
     updateThreadStream(tid, (prev) => ({
       ...prev,
       active: true,
+      optimistic: false,
       runId: evRunId > 0 ? Math.max(Number(prev?.runId || 0), evRunId) : prev?.runId || 0,
+      step: evStep > 0 ? Math.max(Number(prev?.step || 0), evStep) : prev?.step || 1,
       thinkingDone: true,
       thinkingOpen: false,
       text: prev.text + (ev.delta || ""),
@@ -1903,16 +1985,19 @@ function handleSseEvent(ev) {
   if (type === "turn_done" || type === "turn_error") {
     if (isStaleRun) return;
     const stream = ensureThreadStream(tid);
+    const finalizedAt = Date.now();
+    const doneRunId = Math.max(Number(stream.runId || 0), evRunId);
     const finalText = ev.content || ev.final_text || stream.text || (ev.error ? `오류: ${ev.error}` : "");
     const finalizedMsg = {
-      id: ev.message_id || `asst-${Date.now()}`,
+      id: ev.message_id || `asst-${finalizedAt}`,
       thread_id: tid,
       role: "assistant",
       content: finalText,
       thinking: stream.thinking,
       tools: stream.tools,
       usage: getState().usageByThread[tid] || null,
-      created_at: Math.floor(Date.now() / 1000),
+      created_at: Math.floor(finalizedAt / 1000),
+      _clientAddedAt: finalizedAt,
     };
 
     setState((s) => ({
@@ -1930,7 +2015,10 @@ function handleSseEvent(ev) {
         ...s.streamingByThread,
         [tid]: {
           active: false,
-          runId: Math.max(Number(stream.runId || 0), evRunId),
+          optimistic: false,
+          runId: doneRunId,
+          lastCompletedRunId: Math.max(Number(stream.lastCompletedRunId || 0), doneRunId),
+          completedAt: finalizedAt,
           step: 0,
           startedAt: 0,
           thinking: "",
