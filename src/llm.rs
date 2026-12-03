@@ -58,15 +58,28 @@ pub enum StreamDelta {
     Text(String),
 }
 
-static LLM_HTTP_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
+const LLM_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const LLM_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(90);
+const NON_SSE_BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn build_llm_http_client(connect_timeout: Duration, read_timeout: Duration) -> Client {
     Client::builder()
-        .timeout(Duration::from_secs(180))
-        .connect_timeout(Duration::from_secs(20))
+        // Do not set a global `.timeout(...)` total request lifetime cap:
+        // reqwest's total timeout aborts healthy >180s long-form / high-reasoning
+        // SSE streams mid-flight and triggers duplicate retries. Per-read socket
+        // `.read_timeout(90s)` plus `SSE_CHUNK_IDLE_TIMEOUT` (60s) and
+        // `LLM_REQUEST_CONNECT_TIMEOUT` (120s) bound stalled connections cleanly.
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
         .pool_max_idle_per_host(8)
         .pool_idle_timeout(Duration::from_secs(45))
         .tcp_keepalive(Duration::from_secs(30))
         .build()
         .unwrap_or_else(|_| Client::new())
+}
+
+static LLM_HTTP_CLIENT: std::sync::LazyLock<Client> = std::sync::LazyLock::new(|| {
+    build_llm_http_client(LLM_HTTP_CONNECT_TIMEOUT, LLM_HTTP_READ_TIMEOUT)
 });
 
 const MAX_SSE_LINE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
@@ -3020,10 +3033,16 @@ where
         let mut non_sse_resp = resp_opt.take().unwrap();
         let mut raw_bytes: Vec<u8> = Vec::new();
         let mut chunk_read_err: Option<anyhow::Error> = None;
+        let non_sse_deadline = std::time::Instant::now() + NON_SSE_BODY_TOTAL_TIMEOUT;
         loop {
+            let remaining = non_sse_deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                bail!("LLM non-SSE body read timed out (total > 180s)");
+            }
+            let chunk_budget = SSE_CHUNK_IDLE_TIMEOUT.min(remaining);
             match await_with_esc_interrupt(
                 non_sse_resp.chunk(),
-                SSE_CHUNK_IDLE_TIMEOUT,
+                chunk_budget,
                 "LLM non-SSE body read timed out",
             )
             .await?
@@ -4850,5 +4869,149 @@ mod error_redaction_tests {
         assert_eq!(st.out.usage.output_tokens, 320);
         assert_eq!(st.out.usage.cache_read_tokens, 10200);
         assert_eq!(st.out.usage.context_tokens, 14500);
+    }
+
+    #[test]
+    fn llm_http_client_timeout_constants_preserve_streaming_and_nonstream_invariants() {
+        assert_eq!(LLM_HTTP_CONNECT_TIMEOUT, Duration::from_secs(30));
+        assert_eq!(LLM_HTTP_READ_TIMEOUT, Duration::from_secs(90));
+        assert_eq!(SSE_CHUNK_IDLE_TIMEOUT, Duration::from_secs(60));
+        assert_eq!(LLM_REQUEST_CONNECT_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(NON_SSE_BODY_TOTAL_TIMEOUT, Duration::from_secs(180));
+        assert!(
+            LLM_HTTP_READ_TIMEOUT > SSE_CHUNK_IDLE_TIMEOUT,
+            "socket read_timeout must exceed per-chunk SSE idle timeout so chunk idle guard fires cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_llm_http_client_streams_past_read_timeout_without_total_cap_and_bounds_stalls() {
+        let client = build_llm_http_client(Duration::from_secs(5), Duration::from_millis(250));
+
+        // 1. Healthy stream emitting chunks every 90ms for ~540ms (> 2x read_timeout=250ms)
+        //    must succeed completely (would fail if a global total `.timeout(...)` were set).
+        let healthy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let healthy_addr = healthy_listener.local_addr().unwrap();
+        let healthy_server = tokio::spawn(async move {
+            let (mut stream, _) =
+                tokio::time::timeout(Duration::from_secs(5), healthy_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let _ = read_mock_http_request(&mut stream).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(header.as_bytes()).await.unwrap();
+            for i in 1..=6 {
+                let payload = format!("data: chunk-{i}\n\n");
+                let frame = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+                stream.write_all(frame.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(90)).await;
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let mut resp = client
+            .post(format!("http://{healthy_addr}/v1/responses"))
+            .json(&json!({"stream": true}))
+            .send()
+            .await
+            .unwrap();
+        let mut collected = String::new();
+        while let Some(chunk) = resp.chunk().await.unwrap() {
+            collected.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        healthy_server.await.unwrap();
+        for i in 1..=6 {
+            assert!(
+                collected.contains(&format!("data: chunk-{i}")),
+                "missing chunk {i} in long healthy stream: {collected}"
+            );
+        }
+
+        // 2. Stalled stream (idle > read_timeout=250ms) must error with timeout.
+        let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall_listener.local_addr().unwrap();
+        let stall_server = tokio::spawn(async move {
+            let (mut stream, _) =
+                tokio::time::timeout(Duration::from_secs(5), stall_listener.accept())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let _ = read_mock_http_request(&mut stream).await;
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(header.as_bytes()).await.unwrap();
+            let payload = "data: start\n\n";
+            let frame = format!("{:x}\r\n{}\r\n", payload.len(), payload);
+            stream.write_all(frame.as_bytes()).await.unwrap();
+            stream.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        });
+
+        let mut stall_resp = client
+            .post(format!("http://{stall_addr}/v1/responses"))
+            .json(&json!({"stream": true}))
+            .send()
+            .await
+            .unwrap();
+        let first = stall_resp.chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("data: start"));
+        let err = stall_resp
+            .chunk()
+            .await
+            .expect_err("stalled SSE stream should hit read_timeout");
+        assert!(
+            err.is_timeout() || err.to_string().to_ascii_lowercase().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        stall_server.abort();
+    }
+
+    #[tokio::test]
+    async fn call_llm_streaming_completes_chunked_delayed_sse_in_single_attempt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let (headers, _) = read_mock_http_request(&mut stream).await;
+            assert!(headers.starts_with("POST /v1/responses "));
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+            stream.write_all(header.as_bytes()).await.unwrap();
+            let events = [
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Long \"}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"reasoning \"}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"stream ok\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r-long\",\"model\":\"gpt-6-astra\"}}\n\n",
+            ];
+            for ev in events {
+                let frame = format!("{:x}\r\n{}\r\n", ev.len(), ev);
+                stream.write_all(frame.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            stream.write_all(b"0\r\n\r\n").await.unwrap();
+            let _ = stream.shutdown().await;
+        });
+
+        let cfg = AppConfig {
+            base_url: format!("http://{address}/v1"),
+            api_key: FIXTURE_KEY.to_string(),
+            ..AppConfig::default()
+        };
+        let mut deltas = Vec::new();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(5),
+            call_llm_streaming(&cfg, "system", &[], &[], |d| deltas.push(d)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(resp.content, "Long reasoning stream ok");
+        assert_eq!(deltas.len(), 3);
     }
 }
