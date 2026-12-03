@@ -24,7 +24,13 @@ import {
   subscribe,
   updateThreadStream,
 } from "./store.js";
-import { createThinkingEl, createToolTimelineEl } from "./timeline.js";
+import {
+  createPendingIndicatorEl,
+  createThinkingEl,
+  createToolTimelineEl,
+  formatElapsedCompact,
+  parseToolArgs,
+} from "./timeline.js";
 
 let planExpanded = false;
 let userPinnedToBottom = true;
@@ -439,39 +445,55 @@ function renderChatFeed(st) {
     const liveTurn = document.createElement("article");
     liveTurn.className = "msg-turn assistant live-turn";
 
+    const hasActiveThinking = Boolean(stream.active && stream.thinking && !stream.thinkingDone);
+    const hasTools = Boolean(stream.tools?.length);
+    const hasActiveTopIndicator = Boolean(stream.active && (hasActiveThinking || hasTools));
+    const streamStartedAt = Number(stream.startedAt || Date.now());
+
     if (stream.thinking) {
       liveTurn.appendChild(
         createThinkingEl(stream.thinking, {
-          streaming: stream.active && !stream.thinkingDone,
-          elapsedMs: stream.thinkingElapsedMs || Date.now() - (stream.startedAt || Date.now()),
+          streaming: hasActiveThinking,
+          elapsedMs: stream.thinkingElapsedMs || Math.max(0, Date.now() - streamStartedAt),
+          startedAt: streamStartedAt,
           open: Boolean(stream.thinkingOpen),
         }),
       );
     }
 
-    if (stream.tools?.length) {
+    if (hasTools) {
       liveTurn.appendChild(
         createToolTimelineEl(stream.tools, {
-          groupKey: `live-${tid}-${stream.startedAt || 0}`,
+          groupKey: `live-${tid}-${streamStartedAt}`,
           streaming: Boolean(stream.active),
+          startedAt: streamStartedAt,
+          elapsedMs: Math.max(0, Date.now() - streamStartedAt),
           onOpenFile: (filePath, opts) => canvasApi.openFilePreview(filePath, opts),
           onOpenDiff: (diffInfo) => canvasApi.openDiffView(diffInfo),
         }),
       );
     }
 
-    if (stream.text || stream.active) {
+    if (stream.text) {
       const prose = document.createElement("div");
       prose.className = "md-prose";
-      const html = renderMarkdownHtml(stream.text || "");
+      const html = renderMarkdownHtml(stream.text);
       safeSetHtml(prose, html);
-      if (stream.active) {
+      if (stream.active && !hasActiveTopIndicator) {
         const cursor = document.createElement("span");
         cursor.className = "stream-cursor";
         cursor.setAttribute("aria-hidden", "true");
         prose.appendChild(cursor);
       }
       liveTurn.appendChild(prose);
+    } else if (stream.active && !hasActiveTopIndicator) {
+      liveTurn.appendChild(
+        createPendingIndicatorEl({
+          startedAt: streamStartedAt,
+          elapsedMs: Math.max(0, Date.now() - streamStartedAt),
+          lang: st.config?.language || "ko",
+        }),
+      );
     }
 
     frag.appendChild(liveTurn);
@@ -1656,7 +1678,8 @@ function handleSseEvent(ev) {
     });
 
     if (unifiedDiff) {
-      const path = ev.arguments?.path || result?.path || name;
+      const parsedArgs = parseToolArgs(ev);
+      const path = parsedArgs.path || parsedArgs.file_path || result?.path || name;
       setState((s) => ({
         ...s,
         diffsByThread: {
@@ -1977,6 +2000,20 @@ if (chatColumnEl) {
   bindCodeCopyDelegation(chatColumnEl);
   bindFileLinkDelegation(chatColumnEl, (filePath, opts) => canvasApi.openFilePreview(filePath, opts));
 }
+
+// Live 1s elapsed-time ticker for streaming Thinking / Work-Group indicators (zero full re-renders)
+window.setInterval(() => {
+  const nodes = document.querySelectorAll("[data-live-elapsed-start]");
+  if (!nodes.length) return;
+  const now = Date.now();
+  for (const el of nodes) {
+    const start = Number(el.dataset.liveElapsedStart || 0);
+    if (start > 0) {
+      const formatted = formatElapsedCompact(Math.max(0, now - start));
+      if (el.textContent !== formatted) el.textContent = formatted;
+    }
+  }
+}, 1000);
 
 // Auto-collapse sidebar on narrow viewport resize and restore cleanly on expand
 let lastWasCompact = window.innerWidth <= 780;

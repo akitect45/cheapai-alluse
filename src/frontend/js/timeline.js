@@ -4,7 +4,7 @@
 //   1. File name  -> opens clean File Preview (no diff markers, Markdown Preview|Raw)
 //   2. +N -M badge -> opens focused single-edit Diff in the right canvas
 
-import { countDiffStats, escapeHtml, getFileBadgeMeta, renderUnifiedDiffHtml, safeSetHtml } from "./markdown.js";
+import { countDiffStats, getFileBadgeMeta, renderUnifiedDiffHtml, safeSetHtml } from "./markdown.js";
 
 const FILE_EDIT_TOOLS = new Set([
   "fs_edit_file",
@@ -23,18 +23,55 @@ const FILE_READ_TOOLS = new Set([
 
 const openWorkGroupState = new Map();
 
-function formatDuration(ms) {
-  if (!Number.isFinite(ms) || ms <= 0) return "";
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const secs = ms / 1000;
-  if (secs < 60) return `${secs.toFixed(1)}s`;
+export function formatElapsedCompact(ms) {
+  if (!Number.isFinite(ms) || ms < 1000) return "";
+  const secs = Math.floor(ms / 1000);
+  if (secs < 60) return `${secs}s`;
   const mins = Math.floor(secs / 60);
-  const rem = Math.round(secs % 60);
+  const rem = secs % 60;
   return `${mins}m ${rem}s`;
 }
 
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  const secs = Math.round(ms / 1000);
+  if (secs < 60) return `${secs}s`;
+  const mins = Math.floor(secs / 60);
+  const rem = secs % 60;
+  return `${mins}m ${rem}s`;
+}
+
+export function parseToolArgs(tool) {
+  const raw = tool?.arguments;
+  if (!raw) return {};
+  if (typeof raw === "object" && !Array.isArray(raw)) return raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // Partial streaming JSON string fallback: extract known primary string fields safely
+      const m = trimmed.match(
+        /"(path|file_path|target_path|command|cmd|query|url|title|pattern)"\s*:\s*"([^"\\]*(?:\\.[^"\\]*)*)"/,
+      );
+      if (m) {
+        return {
+          [m[1]]: m[2].replace(/\\\\/g, "\\").replace(/\\"/g, '"'),
+        };
+      }
+    }
+    return {};
+  }
+  return {};
+}
+
 function extractFilePath(tool) {
-  const args = tool?.arguments || {};
+  const args = parseToolArgs(tool);
   const res = typeof tool?.result === "object" && tool.result ? tool.result : {};
   const raw = args.path || args.file_path || args.target_path || res.path || res.file_path || "";
   return String(raw || "").trim();
@@ -46,10 +83,11 @@ function getBasename(pathStr) {
 }
 
 function summarizeArg(tool) {
-  const args = tool?.arguments || {};
+  const args = parseToolArgs(tool);
   const primary =
     args.path ||
     args.file_path ||
+    args.target_path ||
     args.command ||
     args.cmd ||
     args.query ||
@@ -58,9 +96,24 @@ function summarizeArg(tool) {
     args.pattern ||
     "";
   if (primary) return String(primary);
-  const keys = Object.keys(args);
+  const keys = Object.keys(args).filter((k) => !/^\d+$/.test(k));
   if (!keys.length) return "";
-  return `${keys[0]}=${String(args[keys[0]] ?? "").slice(0, 60)}`;
+  const firstKey = keys[0];
+  const rawVal = args[firstKey];
+  let valStr = "";
+  if (rawVal !== undefined && rawVal !== null) {
+    if (typeof rawVal === "object") {
+      try {
+        valStr = JSON.stringify(rawVal);
+      } catch {
+        valStr = "";
+      }
+    } else {
+      valStr = String(rawVal);
+    }
+  }
+  if (!valStr) return "";
+  return `${firstKey}=${valStr.slice(0, 60)}`;
 }
 
 function extractToolDiff(tool) {
@@ -77,7 +130,8 @@ function extractDiffMetrics(tool, diffText) {
   }
   if (diffText) return countDiffStats(diffText);
   if (tool.name === "fs_write_file" || tool.name === "write_file") {
-    const content = String(tool?.arguments?.content || "");
+    const args = parseToolArgs(tool);
+    const content = String(args.content || "");
     if (content) {
       return { adds: content.replace(/\r\n/g, "\n").split("\n").length, dels: 0 };
     }
@@ -190,6 +244,7 @@ function buildWorkGroupHeader(tools, { streaming = false } = {}) {
 
   return {
     headline,
+    totalMs,
     durText: formatDuration(totalMs),
     metaText: metaParts.join(" · "),
     totalAdds,
@@ -201,6 +256,7 @@ function buildWorkGroupHeader(tools, { streaming = false } = {}) {
 }
 
 function buildFileRow(tool, { onOpenFile, onOpenDiff }) {
+  const args = parseToolArgs(tool);
   const filePath = extractFilePath(tool);
   const diffText = extractToolDiff(tool);
   const isEdit = FILE_EDIT_TOOLS.has(tool.name) || Boolean(diffText);
@@ -240,8 +296,8 @@ function buildFileRow(tool, { onOpenFile, onOpenDiff }) {
     e.preventDefault();
     e.stopPropagation();
     if (!filePath) return;
-    const lineStart = Number(tool?.arguments?.start_line || tool?.arguments?.line_start || 0);
-    const lineEnd = Number(tool?.arguments?.end_line || tool?.arguments?.line_end || lineStart);
+    const lineStart = Number(args.start_line || args.line_start || 0);
+    const lineEnd = Number(args.end_line || args.line_end || lineStart);
     onOpenFile?.(filePath, { lineStart, lineEnd });
   });
 
@@ -353,7 +409,35 @@ function buildStepDetailsRow(tool) {
   return details;
 }
 
-export function createThinkingEl(thinkingText, { streaming = false, elapsedMs = 0, open = false } = {}) {
+export function createPendingIndicatorEl({ elapsedMs = 0, startedAt = 0, lang = "ko" } = {}) {
+  const isEn = String(lang || "").trim().toLowerCase().startsWith("en");
+  const wrap = document.createElement("div");
+  wrap.className = "stream-wait-indicator";
+  wrap.setAttribute("role", "status");
+  wrap.setAttribute("aria-live", "polite");
+
+  const label = document.createElement("span");
+  label.className = "shimmer-text";
+  label.textContent = isEn ? "Thinking" : "생각하는 중";
+  wrap.appendChild(label);
+
+  const liveMs = elapsedMs > 0 ? elapsedMs : startedAt > 0 ? Math.max(0, Date.now() - startedAt) : 0;
+  const elapsedText = formatElapsedCompact(liveMs);
+  if (startedAt > 0 || elapsedText) {
+    const durEl = document.createElement("span");
+    durEl.className = "indicator-elapsed";
+    if (startedAt > 0) durEl.dataset.liveElapsedStart = String(startedAt);
+    durEl.textContent = elapsedText;
+    wrap.appendChild(durEl);
+  }
+
+  return wrap;
+}
+
+export function createThinkingEl(
+  thinkingText,
+  { streaming = false, elapsedMs = 0, startedAt = 0, open = false } = {},
+) {
   const details = document.createElement("details");
   details.className = `thinking-box${streaming ? " streaming" : ""}`;
   if (open) details.open = true;
@@ -361,16 +445,30 @@ export function createThinkingEl(thinkingText, { streaming = false, elapsedMs = 
   const summary = document.createElement("summary");
   summary.className = "thinking-summary";
 
-  const secLabel = elapsedMs > 0 ? ` · ${(elapsedMs / 1000).toFixed(1)}s` : "";
-  const titleText = streaming ? `생각하는 중${secLabel}` : `생각 과정${secLabel}`;
-
   const left = document.createElement("span");
   left.className = "thinking-label";
-  const dot = document.createElement("span");
-  dot.className = "thinking-pulse";
+
   const label = document.createElement("span");
-  label.textContent = titleText;
-  left.append(dot, label);
+  label.className = streaming ? "thinking-title shimmer-text" : "thinking-title";
+  label.textContent = streaming ? "생각하는 중" : "생각 과정";
+  left.appendChild(label);
+
+  const durText = streaming ? formatElapsedCompact(elapsedMs) : formatDuration(elapsedMs);
+  if (streaming || durText) {
+    const durEl = document.createElement("span");
+    durEl.className = "indicator-elapsed";
+    if (streaming && startedAt > 0) {
+      durEl.dataset.liveElapsedStart = String(startedAt);
+    }
+    durEl.textContent = durText;
+    left.appendChild(durEl);
+  }
+
+  const chev = document.createElement("span");
+  chev.className = "thinking-chev";
+  chev.setAttribute("aria-hidden", "true");
+  chev.textContent = "›";
+  left.appendChild(chev);
 
   const hint = document.createElement("span");
   hint.className = "mono";
@@ -393,7 +491,7 @@ export function createToolTimelineEl(tools = [], opts = {}) {
   wrap.className = "tool-timeline";
   if (!Array.isArray(tools) || !tools.length) return wrap;
 
-  const { streaming = false, groupKey = "", onOpenFile, onOpenDiff } = opts;
+  const { streaming = false, groupKey = "", elapsedMs = 0, startedAt = 0, onOpenFile, onOpenDiff } = opts;
   const header = buildWorkGroupHeader(tools, { streaming });
   const key = groupKey || String(tools[0]?.id || `wg-${tools.length}`);
 
@@ -419,21 +517,42 @@ export function createToolTimelineEl(tools = [], opts = {}) {
   const left = document.createElement("span");
   left.className = "work-group-left";
 
-  const dot = document.createElement("span");
-  dot.className = `tool-status-badge ${header.hasRunning ? "running" : header.hasError ? "err" : "ok"}`;
-  dot.setAttribute("aria-hidden", "true");
-  dot.textContent = header.hasRunning ? "●" : header.hasError ? "!" : "✓";
+  if (!header.hasRunning && header.hasError) {
+    const errBadge = document.createElement("span");
+    errBadge.className = "tool-status-badge err";
+    errBadge.setAttribute("aria-hidden", "true");
+    errBadge.textContent = "!";
+    left.appendChild(errBadge);
+  }
 
   const title = document.createElement("span");
-  title.className = "work-group-title";
+  title.className = header.hasRunning ? "work-group-title shimmer-text" : "work-group-title";
   title.textContent = header.headline;
+  left.appendChild(title);
+
+  if (header.hasRunning) {
+    const runningStart =
+      startedAt ||
+      tools.find((t) => t.startedAt)?.startedAt ||
+      0;
+    const liveMs =
+      elapsedMs > 0
+        ? elapsedMs
+        : runningStart > 0
+          ? Math.max(0, Date.now() - runningStart)
+          : header.totalMs;
+    const durEl = document.createElement("span");
+    durEl.className = "indicator-elapsed";
+    if (runningStart > 0) durEl.dataset.liveElapsedStart = String(runningStart);
+    durEl.textContent = formatElapsedCompact(liveMs);
+    left.appendChild(durEl);
+  }
 
   const chev = document.createElement("span");
   chev.className = "work-group-chev";
   chev.setAttribute("aria-hidden", "true");
   chev.textContent = "›";
-
-  left.append(dot, title, chev);
+  left.appendChild(chev);
 
   const meta = document.createElement("span");
   meta.className = "work-group-meta";
@@ -456,7 +575,9 @@ export function createToolTimelineEl(tools = [], opts = {}) {
 
   for (const tool of tools) {
     const filePath = extractFilePath(tool);
-    const isFileRow = Boolean(filePath) && (FILE_EDIT_TOOLS.has(tool.name) || FILE_READ_TOOLS.has(tool.name) || Boolean(extractToolDiff(tool)));
+    const isFileRow =
+      Boolean(filePath) &&
+      (FILE_EDIT_TOOLS.has(tool.name) || FILE_READ_TOOLS.has(tool.name) || Boolean(extractToolDiff(tool)));
     if (isFileRow) {
       list.appendChild(buildFileRow(tool, { onOpenFile, onOpenDiff }));
     } else {
