@@ -1,6 +1,13 @@
 // AllUse v1.0.7 — Application Bootloader, Streaming Feed & Global Shortcuts
 
-import { api, connectSse, isNativeWebView, withBasePath } from "./api.js";
+import {
+  api,
+  connectSse,
+  createResyncCoalescer,
+  isNativeWebView,
+  reconcileThreadStreamFromSnapshot,
+  withBasePath,
+} from "./api.js";
 import { initCanvas } from "./canvas.js";
 import {
   buildApprovalCard,
@@ -822,9 +829,13 @@ function extractDiffsFromMessages(messages = []) {
   return diffs;
 }
 
-async function loadThreadMessages(threadId) {
+async function loadThreadMessages(threadId, { preserveScroll = false } = {}) {
+  let msgFetchOk = true;
   const [msgRes, planRes, artRes, apRes, qRes] = await Promise.all([
-    api.listMessages(threadId).catch(() => ({ messages: [] })),
+    api.listMessages(threadId).catch(() => {
+      msgFetchOk = false;
+      return { messages: [] };
+    }),
     api.getPlan(threadId).catch(() => ({ plan: null })),
     api.getArtifacts(threadId).catch(() => ({ artifacts: [] })),
     api.getApprovals(threadId).catch(() => ({ approvals: [] })),
@@ -843,30 +854,29 @@ async function loadThreadMessages(threadId) {
 
   setState((s) => {
     const prevStream = s.streamingByThread[threadId];
-    const nextStreamingByThread = liveStream?.running
-      ? {
-          ...s.streamingByThread,
-          [threadId]: {
-            active: true,
-            runId: Number(liveStream.run_id || prevStream?.runId || 0),
-            step: Number(liveStream.step || prevStream?.step || 1),
-            startedAt: prevStream?.startedAt || (Number(liveStream.started_at || 0) * 1000) || Date.now(),
-            thinking: liveStream.thinking_buffer || prevStream?.thinking || "",
-            thinkingOpen: prevStream?.thinkingOpen ?? true,
-            thinkingDone: Boolean(liveStream.text_buffer || prevStream?.thinkingDone),
-            thinkingElapsedMs: prevStream?.thinkingElapsedMs || 0,
-            text: liveStream.text_buffer || prevStream?.text || "",
-            tools: prevStream?.tools || [],
-          },
-        }
-      : s.streamingByThread;
+    const nextStream = reconcileThreadStreamFromSnapshot(prevStream, liveStream, {
+      fetchedOk: msgFetchOk,
+    });
+    const nextStreamingByThread =
+      nextStream !== prevStream
+        ? {
+            ...s.streamingByThread,
+            [threadId]: nextStream,
+          }
+        : s.streamingByThread;
 
     return {
       ...s,
-      messagesByThread: { ...s.messagesByThread, [threadId]: msgs },
-      queuedPromptsByThread: { ...s.queuedPromptsByThread, [threadId]: queuedPrompts },
+      messagesByThread: msgFetchOk
+        ? { ...s.messagesByThread, [threadId]: msgs }
+        : s.messagesByThread,
+      queuedPromptsByThread: msgFetchOk
+        ? { ...s.queuedPromptsByThread, [threadId]: queuedPrompts }
+        : s.queuedPromptsByThread,
       streamingByThread: nextStreamingByThread,
-      diffsByThread: { ...s.diffsByThread, [threadId]: hydratedDiffs },
+      diffsByThread: msgFetchOk
+        ? { ...s.diffsByThread, [threadId]: hydratedDiffs }
+        : s.diffsByThread,
       plansByThread: planRes?.plan
         ? { ...s.plansByThread, [threadId]: planRes.plan }
         : { ...s.plansByThread, [threadId]: null },
@@ -888,8 +898,49 @@ async function loadThreadMessages(threadId) {
     };
   });
   renderChatFeed(getState());
-  scrollToBottom(true);
+  if (!preserveScroll) {
+    scrollToBottom(true);
+  }
 }
+
+async function resyncStateAfterSseGap(_ev) {
+  const activeTid = getState().activeThreadId;
+  const tasks = [api.listThreads(activeTid || "").catch(() => null)];
+  if (activeTid) {
+    tasks.push(loadThreadMessages(activeTid, { preserveScroll: true }).catch(() => {}));
+  }
+  const [threadsRes] = await Promise.all(tasks);
+  if (threadsRes && Array.isArray(threadsRes.threads)) {
+    const activeByThread = new Map();
+    if (Array.isArray(threadsRes.active_streams)) {
+      for (const st of threadsRes.active_streams) {
+        if (st?.thread_id) activeByThread.set(st.thread_id, st);
+      }
+    }
+    setState((s) => {
+      let nextStreaming = s.streamingByThread;
+      for (const [tid, prevStream] of Object.entries(s.streamingByThread)) {
+        if (tid === activeTid) continue;
+        const live = activeByThread.get(tid) || null;
+        const reconciled = reconcileThreadStreamFromSnapshot(prevStream, live, {
+          fetchedOk: true,
+        });
+        if (reconciled !== prevStream) {
+          if (nextStreaming === s.streamingByThread) nextStreaming = { ...s.streamingByThread };
+          nextStreaming[tid] = reconciled;
+        }
+      }
+      return {
+        ...s,
+        threads: threadsRes.threads,
+        streamingByThread: nextStreaming,
+      };
+    });
+  }
+  scheduleFeedRender();
+}
+
+const sseResync = createResyncCoalescer(resyncStateAfterSseGap, { minIntervalMs: 250 });
 
 async function selectThread(threadId) {
   if (!threadId) return;
@@ -1337,6 +1388,12 @@ function handleSseEvent(ev) {
 
   if (type === "connected" || type === "ping") {
     setState({ connected: true });
+    return;
+  }
+
+  if (type === "resync_required") {
+    setState({ connected: true });
+    sseResync.trigger(ev);
     return;
   }
 
@@ -2239,6 +2296,10 @@ async function boot() {
   let sseWasDisconnected = false;
   connectSse({
     onEvent: handleSseEvent,
+    onResync: (ev) => {
+      setState({ connected: true });
+      sseResync.trigger(ev);
+    },
     onStatus: (ok) => {
       if (!ok) {
         if (sseHasConnectedOnce) sseWasDisconnected = true;
@@ -2250,14 +2311,7 @@ async function boot() {
       sseWasDisconnected = false;
       setState({ connected: true });
       if (needsResync) {
-        const tid = getState().activeThreadId;
-        if (tid) {
-          loadThreadMessages(tid).then(() => {
-            // Clear stale streaming indicator if backend no longer reports an active turn
-            updateThreadStream(tid, (prev) => ({ ...prev, active: false }));
-            scheduleFeedRender();
-          }).catch(() => {});
-        }
+        sseResync.trigger({ type: "resync_required", reason: "sse_reconnected" });
       }
     },
   });

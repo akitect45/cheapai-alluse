@@ -1592,7 +1592,24 @@ impl SseDeltaCoalescer {
     }
 }
 
+fn build_sse_resync_required_event(skipped: u64) -> Value {
+    json!({
+        "type": "resync_required",
+        "reason": "sse_lagged",
+        "skipped": skipped,
+        "ts": now_unix_secs(),
+    })
+}
+
 async fn handle_sse(stream: &mut TcpStream) -> Result<()> {
+    let mut rx = subscribe_events();
+    handle_sse_with_rx(stream, &mut rx).await
+}
+
+async fn handle_sse_with_rx(
+    stream: &mut TcpStream,
+    rx: &mut tokio::sync::broadcast::Receiver<Value>,
+) -> Result<()> {
     let headers = concat!(
         "HTTP/1.1 200 OK\r\n",
         "Content-Type: text/event-stream; charset=utf-8\r\n",
@@ -1604,7 +1621,6 @@ async fn handle_sse(stream: &mut TcpStream) -> Result<()> {
     write_http_bytes(stream, headers.as_bytes()).await?;
     stream.flush().await?;
 
-    let mut rx = subscribe_events();
     let init_evt = json!({ "type": "connected", "ts": now_unix_secs(), "coalesce_ms": 16 });
     let init_line = format!("data: {}\n\n", init_evt);
     write_http_bytes(stream, init_line.as_bytes()).await?;
@@ -1634,7 +1650,19 @@ async fn handle_sse(stream: &mut TcpStream) -> Result<()> {
                     last_keepalive = tokio::time::Instant::now();
                 }
             }
-            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped))) => {
+                let mut wire = String::new();
+                if let Some(ev) = coalescer.flush() {
+                    wire.push_str(&format!("data: {}\n\n", ev));
+                }
+                let resync_evt = build_sse_resync_required_event(skipped);
+                wire.push_str(&format!("data: {}\n\n", resync_evt));
+                if write_http_bytes(stream, wire.as_bytes()).await.is_err() {
+                    break;
+                }
+                let _ = stream.flush().await;
+                last_keepalive = tokio::time::Instant::now();
+            }
             Ok(Err(_)) => break,
             Err(_) => {
                 if let Some(ev) = coalescer.flush() {
@@ -8545,5 +8573,75 @@ mod http_security_tests {
 
         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         let _ = crate::db::delete_thread(&tid);
+    }
+
+    #[tokio::test]
+    async fn handle_sse_emits_resync_required_on_broadcast_lag_and_keeps_streaming() {
+        let (tx, mut rx) = tokio::sync::broadcast::channel::<Value>(2);
+        // Overflow the bounded broadcast ring before the SSE loop reads so the first
+        // recv() returns RecvError::Lagged(3) while keeping the newest 2 events queued.
+        for i in 1..=5 {
+            let _ = tx.send(json!({
+                "type": "text_delta",
+                "thread_id": "t-lag",
+                "step": 1,
+                "delta": format!("chunk-{i} ")
+            }));
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut server_stream, _) = listener.accept().await.unwrap();
+            handle_sse_with_rx(&mut server_stream, &mut rx).await
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        // Send a terminal turn_done event after a brief yield, then close the sender
+        // so handle_sse_with_rx exits cleanly once all queued events are flushed.
+        let sender_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            let _ = tx.send(json!({
+                "type": "turn_done",
+                "thread_id": "t-lag",
+                "content": "recovered"
+            }));
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            drop(tx);
+        });
+
+        let mut raw = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.read_to_end(&mut raw))
+            .await
+            .expect("SSE stream should close after sender drop")
+            .unwrap();
+        sender_task.await.unwrap();
+        server_task.await.unwrap().unwrap();
+
+        let text = String::from_utf8_lossy(&raw);
+        assert!(text.contains("HTTP/1.1 200 OK"), "missing HTTP 200: {text}");
+        assert!(text.contains("Cache-Control: no-store"), "missing no-store: {text}");
+
+        let events: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|payload| serde_json::from_str::<Value>(payload).ok())
+            .collect();
+
+        assert!(
+            events.iter().any(|ev| ev["type"] == "connected"),
+            "missing connected event: {events:?}"
+        );
+        let resync_ev = events
+            .iter()
+            .find(|ev| ev["type"] == "resync_required")
+            .expect("missing resync_required event on broadcast lag");
+        assert_eq!(resync_ev["reason"], "sse_lagged");
+        assert_eq!(resync_ev["skipped"], 3);
+        assert!(resync_ev["ts"].as_u64().unwrap_or(0) > 0);
+        assert!(
+            events.iter().any(|ev| ev["type"] == "turn_done" && ev["content"] == "recovered"),
+            "SSE stream must remain open and deliver subsequent events after resync_required: {events:?}"
+        );
     }
 }

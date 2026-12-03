@@ -273,7 +273,114 @@ export const api = {
     request("/api/crew/post", { method: "POST", body: { thread_id: threadId, text } }),
 };
 
-export function connectSse({ onEvent, onStatus }) {
+export function createResyncCoalescer(resyncFn, { minIntervalMs = 250 } = {}) {
+  let inFlight = false;
+  let pendingEvent = null;
+  let timer = null;
+  let lastRunAt = 0;
+  let disposed = false;
+
+  async function run(ev) {
+    if (disposed) return;
+    inFlight = true;
+    lastRunAt = Date.now();
+    try {
+      await resyncFn(ev);
+    } catch {
+      // Caller handles or ignores transient resync errors
+    } finally {
+      inFlight = false;
+      if (!disposed && pendingEvent !== null) {
+        const nextEv = pendingEvent;
+        pendingEvent = null;
+        schedule(nextEv);
+      }
+    }
+  }
+
+  function schedule(ev) {
+    if (disposed) return;
+    if (inFlight) {
+      pendingEvent = ev;
+      return;
+    }
+    const elapsed = Date.now() - lastRunAt;
+    const wait = lastRunAt > 0 && elapsed < minIntervalMs ? minIntervalMs - elapsed : 0;
+    if (wait <= 0) {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      run(ev);
+      return;
+    }
+    pendingEvent = ev;
+    if (!timer) {
+      timer = globalThis.setTimeout(() => {
+        timer = null;
+        if (disposed) return;
+        const nextEv = pendingEvent;
+        pendingEvent = null;
+        if (nextEv !== null) run(nextEv);
+      }, wait);
+    }
+  }
+
+  return {
+    trigger(ev = { type: "resync_required" }) {
+      schedule(ev);
+    },
+    dispose() {
+      disposed = true;
+      pendingEvent = null;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
+export function reconcileThreadStreamFromSnapshot(prevStream, liveStream, { fetchedOk = true } = {}) {
+  if (!fetchedOk) return prevStream;
+  if (liveStream?.running) {
+    return {
+      active: true,
+      runId: Number(liveStream.run_id || prevStream?.runId || 0),
+      step: Number(liveStream.step || prevStream?.step || 1),
+      startedAt: prevStream?.startedAt || (Number(liveStream.started_at || 0) * 1000) || Date.now(),
+      thinking: liveStream.thinking_buffer || prevStream?.thinking || "",
+      thinkingOpen: prevStream?.thinkingOpen ?? true,
+      thinkingDone: Boolean(liveStream.text_buffer || prevStream?.thinkingDone),
+      thinkingElapsedMs: prevStream?.thinkingElapsedMs || 0,
+      text: liveStream.text_buffer || prevStream?.text || "",
+      tools: prevStream?.tools || [],
+    };
+  }
+  if (
+    prevStream &&
+    (prevStream.active ||
+      prevStream.text ||
+      prevStream.thinking ||
+      (Array.isArray(prevStream.tools) && prevStream.tools.length > 0))
+  ) {
+    return {
+      active: false,
+      runId: Math.max(Number(prevStream?.runId || 0), Number(liveStream?.run_id || 0)),
+      step: 0,
+      startedAt: 0,
+      thinking: "",
+      thinkingOpen: false,
+      thinkingDone: true,
+      thinkingElapsedMs: 0,
+      text: "",
+      tools: [],
+    };
+  }
+  return prevStream;
+}
+
+export function connectSse({ onEvent, onStatus, onResync }) {
   let es = null;
   let retryDelay = 700;
   let closed = false;
@@ -282,7 +389,8 @@ export function connectSse({ onEvent, onStatus }) {
   function open() {
     if (closed) return;
     try {
-      es = new EventSource(withBasePath("/api/events"));
+      const EventSourceCtor = globalThis.EventSource;
+      es = new EventSourceCtor(withBasePath("/api/events"));
     } catch {
       scheduleReconnect();
       return;
@@ -297,6 +405,10 @@ export function connectSse({ onEvent, onStatus }) {
       if (!msg?.data) return;
       try {
         const parsed = JSON.parse(msg.data);
+        if (parsed?.type === "resync_required" && typeof onResync === "function") {
+          onResync(parsed);
+          return;
+        }
         onEvent?.(parsed);
       } catch {
         // Ignore malformed ping/comment payload
@@ -315,7 +427,7 @@ export function connectSse({ onEvent, onStatus }) {
 
   function scheduleReconnect() {
     if (closed || retryTimer) return;
-    retryTimer = window.setTimeout(() => {
+    retryTimer = globalThis.setTimeout(() => {
       retryTimer = null;
       retryDelay = Math.min(retryDelay * 1.6, 6000);
       open();
